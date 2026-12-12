@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const EXPECTED_ERROR: &str = "error: invalid arguments\n\
-                               Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n";
+                               Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...]\n";
 
 const EXPECTED_LIMITS_ERROR: &str = "error: socket inventory exceeds limits\n";
 
@@ -187,7 +187,7 @@ fn version_short_flag() {
 fn help_long_flag() {
     assert_output(
         &run(&["--help"]),
-        "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n",
+        "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...]\n",
         "",
         0,
     );
@@ -197,7 +197,7 @@ fn help_long_flag() {
 fn help_short_flag() {
     assert_output(
         &run(&["-h"]),
-        "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]]\n",
+        "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...]\n",
         "",
         0,
     );

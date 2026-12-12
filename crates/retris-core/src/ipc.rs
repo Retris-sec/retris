@@ -21,6 +21,10 @@ pub const PROTOCOL_VERSION: u16 = 1;
 pub const HEADER_LEN: usize = 16;
 /// Maximum request frame size including the length prefix (64 KiB).
 pub const MAX_REQUEST_BYTES: usize = 65_536;
+/// Maximum remediation query response frame size (16 KiB, D-015-02).
+pub const MAX_RESPONSE_BYTES: usize = 16_384;
+/// Maximum items per `OP_REMED_LIST` page (D-015-02).
+pub const MAX_REMED_LIST_LIMIT: u16 = 20;
 /// Maximum audit reason length, in Unicode scalar values.
 pub const MAX_REASON_CHARS: usize = 256;
 
@@ -28,6 +32,18 @@ pub const MAX_REASON_CHARS: usize = 256;
 pub const OP_BLOCK_APPLY: u16 = 1;
 /// Operation id: remove a temporary block (O5).
 pub const OP_BLOCK_REMOVE: u16 = 2;
+/// Operation id: approve and apply a pending remediation (TASK-015).
+pub const OP_REMED_APPROVE: u16 = 3;
+/// Operation id: reject a pending remediation (TASK-015).
+pub const OP_REMED_REJECT: u16 = 4;
+/// Operation id: rollback an applied remediation (TASK-015).
+pub const OP_REMED_ROLLBACK: u16 = 5;
+/// Operation id: dry-run precheck of a remediation (TASK-015).
+pub const OP_REMED_DRY_RUN: u16 = 6;
+/// Operation id: list remediation records (TASK-015).
+pub const OP_REMED_LIST: u16 = 7;
+/// Operation id: show one remediation record (TASK-015).
+pub const OP_REMED_SHOW: u16 = 8;
 
 /// Response body codes. `ACK_OK` is the only success code; every
 /// other response is a refusal with a generic fixed message.
@@ -330,6 +346,388 @@ pub fn ack_message(ack: u8) -> &'static str {
     }
 }
 
+/// Typed remediation operations carried over NXRA v1 (TASK-015, D-015-02).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemediationOp {
+    Approve {
+        remediation_id: u64,
+        reason: String,
+    },
+    Reject {
+        remediation_id: u64,
+        reason: String,
+    },
+    Rollback {
+        remediation_id: u64,
+        reason: String,
+    },
+    DryRun {
+        remediation_id: u64,
+    },
+    List {
+        state_filter: u8,
+        limit: u16,
+        offset: u32,
+    },
+    Show {
+        remediation_id: u64,
+    },
+}
+
+/// One validated remediation IPC request (TASK-015).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemediationRequest {
+    pub request_id: u64,
+    pub op: RemediationOp,
+}
+
+/// Unified NXRA v1 request enum (TASK-011 firewall ops + TASK-015 remediation ops).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcRequest {
+    Firewall(Request),
+    Remediation(RemediationRequest),
+}
+
+/// Summary row returned in `OP_REMED_LIST` / `OP_REMED_SHOW` responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemediationWireItem {
+    pub id: u64,
+    pub state: u8,
+    pub risk_score: u8,
+    pub source: Ipv4Addr,
+    pub protocol: u8,
+    pub port: u16,
+    pub duration_secs: u32,
+    pub vector: String,
+    pub evidence: String,
+}
+
+/// Binary response for remediation IPC ops (`3..=8`), capped at [`MAX_RESPONSE_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemediationResponse {
+    pub request_id: u64,
+    pub ack: u8,
+    pub items: Vec<RemediationWireItem>,
+}
+
+fn put_str_u16(out: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
+    put_u16(out, len);
+    out.extend_from_slice(&bytes[..usize::from(len)]);
+}
+
+fn read_str_u16(r: &mut Reader<'_>, max_chars: usize) -> Result<String, IpcError> {
+    let len = r.u16()? as usize;
+    if len > r.remaining() {
+        return Err(IpcError::TruncatedBody);
+    }
+    let bytes = r.take(len)?;
+    let s = std::str::from_utf8(bytes)
+        .map_err(|_| IpcError::BadUtf8)?
+        .to_string();
+    if s.chars().count() > max_chars {
+        return Err(IpcError::BadReason);
+    }
+    for c in s.chars() {
+        if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+            return Err(IpcError::BadReason);
+        }
+    }
+    Ok(s)
+}
+
+/// Encodes one TASK-015 remediation request frame (`OP_REMED_*` `3..=8`).
+pub fn encode_remediation_request(req: &RemediationRequest) -> Vec<u8> {
+    let mut body = Vec::new();
+    let op_id = match &req.op {
+        RemediationOp::Approve {
+            remediation_id,
+            reason,
+        } => {
+            put_u64(&mut body, *remediation_id);
+            put_str_u16(&mut body, reason);
+            OP_REMED_APPROVE
+        }
+        RemediationOp::Reject {
+            remediation_id,
+            reason,
+        } => {
+            put_u64(&mut body, *remediation_id);
+            put_str_u16(&mut body, reason);
+            OP_REMED_REJECT
+        }
+        RemediationOp::Rollback {
+            remediation_id,
+            reason,
+        } => {
+            put_u64(&mut body, *remediation_id);
+            put_str_u16(&mut body, reason);
+            OP_REMED_ROLLBACK
+        }
+        RemediationOp::DryRun { remediation_id } => {
+            put_u64(&mut body, *remediation_id);
+            OP_REMED_DRY_RUN
+        }
+        RemediationOp::List {
+            state_filter,
+            limit,
+            offset,
+        } => {
+            body.push(*state_filter);
+            put_u16(&mut body, *limit);
+            put_u32(&mut body, *offset);
+            OP_REMED_LIST
+        }
+        RemediationOp::Show { remediation_id } => {
+            put_u64(&mut body, *remediation_id);
+            OP_REMED_SHOW
+        }
+    };
+
+    let total = (HEADER_LEN + body.len()) as u32;
+    let mut out = Vec::with_capacity(4 + total as usize);
+    put_u32(&mut out, total);
+    out.extend_from_slice(PROTOCOL_MAGIC);
+    put_u16(&mut out, PROTOCOL_VERSION);
+    put_u16(&mut out, op_id);
+    put_u64(&mut out, req.request_id);
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decodes any NXRA v1 request frame (`1..=8`), preserving exact validation order.
+pub fn decode_any_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
+    if frame.len() < 4 {
+        return Err(IpcError::BadLength);
+    }
+    let total = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if total < HEADER_LEN || 4 + total != frame.len() || frame.len() > MAX_REQUEST_BYTES {
+        return Err(IpcError::BadLength);
+    }
+    let mut r = Reader {
+        buf: &frame[4..],
+        pos: 0,
+    };
+    if r.take(4)? != PROTOCOL_MAGIC {
+        return Err(IpcError::BadMagic);
+    }
+    if r.u16()? != PROTOCOL_VERSION {
+        return Err(IpcError::BadVersion);
+    }
+    let op_id = r.u16()?;
+    let request_id = r.u64()?;
+    match op_id {
+        OP_BLOCK_APPLY | OP_BLOCK_REMOVE => {
+            let op = if op_id == OP_BLOCK_APPLY {
+                FirewallOp::Apply
+            } else {
+                FirewallOp::Remove
+            };
+            let octets = r.take(4)?;
+            let source = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+            let protocol = match r.u8()? {
+                6 => BlockProtocol::Tcp,
+                17 => BlockProtocol::Udp,
+                _ => return Err(IpcError::InvalidField),
+            };
+            let port = r.u16()?;
+            if port == 0 {
+                return Err(IpcError::InvalidField);
+            }
+            let duration_secs = u64::from(r.u32()?);
+            if !(crate::firewall::MIN_BLOCK_DURATION_SECS
+                ..=crate::firewall::MAX_BLOCK_DURATION_SECS)
+                .contains(&duration_secs)
+            {
+                return Err(IpcError::InvalidField);
+            }
+            let reason = read_str_u16(&mut r, MAX_REASON_CHARS)?;
+            if r.remaining() != 0 {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(IpcRequest::Firewall(Request {
+                op,
+                request_id,
+                source,
+                protocol,
+                port,
+                duration_secs,
+                reason,
+            }))
+        }
+        OP_REMED_APPROVE | OP_REMED_REJECT | OP_REMED_ROLLBACK => {
+            let remediation_id = r.u64()?;
+            if remediation_id == 0 {
+                return Err(IpcError::InvalidField);
+            }
+            let reason = read_str_u16(&mut r, MAX_REASON_CHARS)?;
+            if r.remaining() != 0 {
+                return Err(IpcError::TrailingBytes);
+            }
+            let op = match op_id {
+                OP_REMED_APPROVE => RemediationOp::Approve {
+                    remediation_id,
+                    reason,
+                },
+                OP_REMED_REJECT => RemediationOp::Reject {
+                    remediation_id,
+                    reason,
+                },
+                _ => RemediationOp::Rollback {
+                    remediation_id,
+                    reason,
+                },
+            };
+            Ok(IpcRequest::Remediation(RemediationRequest {
+                request_id,
+                op,
+            }))
+        }
+        OP_REMED_DRY_RUN | OP_REMED_SHOW => {
+            let remediation_id = r.u64()?;
+            if remediation_id == 0 {
+                return Err(IpcError::InvalidField);
+            }
+            if r.remaining() != 0 {
+                return Err(IpcError::TrailingBytes);
+            }
+            let op = if op_id == OP_REMED_DRY_RUN {
+                RemediationOp::DryRun { remediation_id }
+            } else {
+                RemediationOp::Show { remediation_id }
+            };
+            Ok(IpcRequest::Remediation(RemediationRequest {
+                request_id,
+                op,
+            }))
+        }
+        OP_REMED_LIST => {
+            let state_filter = r.u8()?;
+            // 0xFF = all states, 0..=6 = RemediationState
+            if state_filter != 0xFF && state_filter > 6 {
+                return Err(IpcError::InvalidField);
+            }
+            let limit = r.u16()?;
+            if limit == 0 || limit > MAX_REMED_LIST_LIMIT {
+                return Err(IpcError::InvalidField);
+            }
+            let offset = r.u32()?;
+            if r.remaining() != 0 {
+                return Err(IpcError::TrailingBytes);
+            }
+            Ok(IpcRequest::Remediation(RemediationRequest {
+                request_id,
+                op: RemediationOp::List {
+                    state_filter,
+                    limit,
+                    offset,
+                },
+            }))
+        }
+        _ => Err(IpcError::UnknownOp),
+    }
+}
+
+/// Decodes a remediation-only request frame (`OP_REMED_*` `3..=8`).
+pub fn decode_remediation_request(frame: &[u8]) -> Result<RemediationRequest, IpcError> {
+    match decode_any_request(frame)? {
+        IpcRequest::Remediation(r) => Ok(r),
+        IpcRequest::Firewall(_) => Err(IpcError::UnknownOp),
+    }
+}
+
+/// Encodes a remediation response frame (`ack` + bounded item list, `≤ MAX_RESPONSE_BYTES`).
+pub fn encode_remediation_response(resp: &RemediationResponse) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(resp.ack);
+    let count = resp.items.len().min(usize::from(MAX_REMED_LIST_LIMIT));
+    put_u16(&mut body, count as u16);
+    for item in resp.items.iter().take(count) {
+        put_u64(&mut body, item.id);
+        body.push(item.state);
+        body.push(item.risk_score);
+        body.extend_from_slice(&item.source.octets());
+        body.push(item.protocol);
+        put_u16(&mut body, item.port);
+        put_u32(&mut body, item.duration_secs);
+        put_str_u16(&mut body, &item.vector);
+        put_str_u16(&mut body, &item.evidence);
+    }
+    let total = (HEADER_LEN + body.len()) as u32;
+    let mut out = Vec::with_capacity(4 + total as usize);
+    put_u32(&mut out, total);
+    out.extend_from_slice(PROTOCOL_MAGIC);
+    put_u16(&mut out, PROTOCOL_VERSION);
+    put_u16(&mut out, 0);
+    put_u64(&mut out, resp.request_id);
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Decodes and validates a remediation response frame (CLI side).
+pub fn decode_remediation_response(frame: &[u8]) -> Result<RemediationResponse, IpcError> {
+    if frame.len() < 4 {
+        return Err(IpcError::BadLength);
+    }
+    let total = u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+    if total < HEADER_LEN + 3 || 4 + total != frame.len() || frame.len() > MAX_RESPONSE_BYTES {
+        return Err(IpcError::BadLength);
+    }
+    let mut r = Reader {
+        buf: &frame[4..],
+        pos: 0,
+    };
+    if r.take(4)? != PROTOCOL_MAGIC {
+        return Err(IpcError::BadMagic);
+    }
+    if r.u16()? != PROTOCOL_VERSION {
+        return Err(IpcError::BadVersion);
+    }
+    let _op = r.u16()?;
+    let request_id = r.u64()?;
+    let ack = r.u8()?;
+    if ack > ACK_FAILED {
+        return Err(IpcError::InvalidField);
+    }
+    let count = r.u16()? as usize;
+    if count > usize::from(MAX_REMED_LIST_LIMIT) {
+        return Err(IpcError::InvalidField);
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = r.u64()?;
+        let state = r.u8()?;
+        let risk_score = r.u8()?;
+        let octets = r.take(4)?;
+        let source = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+        let protocol = r.u8()?;
+        let port = r.u16()?;
+        let duration_secs = r.u32()?;
+        let vector = read_str_u16(&mut r, MAX_REASON_CHARS)?;
+        let evidence = read_str_u16(&mut r, MAX_REASON_CHARS)?;
+        items.push(RemediationWireItem {
+            id,
+            state,
+            risk_score,
+            source,
+            protocol,
+            port,
+            duration_secs,
+            vector,
+            evidence,
+        });
+    }
+    if r.remaining() != 0 {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(RemediationResponse {
+        request_id,
+        ack,
+        items,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,10 +851,140 @@ mod tests {
     #[test]
     fn constants_match_ipc_design() {
         assert_eq!(MAX_REQUEST_BYTES, 65_536);
+        assert_eq!(MAX_RESPONSE_BYTES, 16_384);
+        assert_eq!(MAX_REMED_LIST_LIMIT, 20);
         assert_eq!(MAX_REASON_CHARS, 256);
         assert_eq!(PROTOCOL_VERSION, 1);
         assert_eq!(ack_message(ACK_DENIED), "request denied");
         assert_eq!(ack_message(ACK_INVALID), "invalid request");
         assert_eq!(ack_message(ACK_FAILED), "operation failed");
+    }
+
+    #[test]
+    fn remediation_requests_round_trip() {
+        let cases = [
+            RemediationRequest {
+                request_id: 101,
+                op: RemediationOp::Approve {
+                    remediation_id: 7,
+                    reason: "verified brute force".into(),
+                },
+            },
+            RemediationRequest {
+                request_id: 102,
+                op: RemediationOp::Reject {
+                    remediation_id: 8,
+                    reason: "false positive".into(),
+                },
+            },
+            RemediationRequest {
+                request_id: 103,
+                op: RemediationOp::Rollback {
+                    remediation_id: 9,
+                    reason: "operator undo".into(),
+                },
+            },
+            RemediationRequest {
+                request_id: 104,
+                op: RemediationOp::DryRun { remediation_id: 10 },
+            },
+            RemediationRequest {
+                request_id: 105,
+                op: RemediationOp::List {
+                    state_filter: 0xFF,
+                    limit: 20,
+                    offset: 0,
+                },
+            },
+            RemediationRequest {
+                request_id: 106,
+                op: RemediationOp::Show { remediation_id: 11 },
+            },
+        ];
+        for case in &cases {
+            let frame = encode_remediation_request(case);
+            assert_eq!(decode_remediation_request(&frame), Ok(case.clone()));
+            assert_eq!(
+                decode_any_request(&frame),
+                Ok(IpcRequest::Remediation(case.clone()))
+            );
+        }
+    }
+
+    #[test]
+    fn remediation_response_round_trip() {
+        let resp = RemediationResponse {
+            request_id: 77,
+            ack: ACK_OK,
+            items: vec![RemediationWireItem {
+                id: 5,
+                state: 0,
+                risk_score: 85,
+                source: Ipv4Addr::new(203, 0, 113, 5),
+                protocol: 6,
+                port: 22,
+                duration_secs: 3600,
+                vector: "ssh_brute_force".into(),
+                evidence: "attempts=25".into(),
+            }],
+        };
+        let frame = encode_remediation_response(&resp);
+        assert!(frame.len() <= MAX_RESPONSE_BYTES);
+        assert_eq!(decode_remediation_response(&frame), Ok(resp));
+    }
+
+    #[test]
+    fn remediation_decoders_reject_adversarial_corpus_without_panic() {
+        // SR-FUZZ-1 deterministic corpus covering truncated, oversized, bad-id,
+        // bad-limit, bad-filter, control-char, and arbitrary byte payloads.
+        let mut bad_limit = encode_remediation_request(&RemediationRequest {
+            request_id: 1,
+            op: RemediationOp::List {
+                state_filter: 0xFF,
+                limit: 21,
+                offset: 0,
+            },
+        });
+        assert_eq!(
+            decode_remediation_request(&bad_limit),
+            Err(IpcError::InvalidField)
+        );
+        bad_limit[20] = 9; // invalid state_filter
+        assert_eq!(
+            decode_remediation_request(&bad_limit),
+            Err(IpcError::InvalidField)
+        );
+
+        let zero_id = encode_remediation_request(&RemediationRequest {
+            request_id: 2,
+            op: RemediationOp::Approve {
+                remediation_id: 0,
+                reason: "ok".into(),
+            },
+        });
+        assert_eq!(
+            decode_remediation_request(&zero_id),
+            Err(IpcError::InvalidField)
+        );
+
+        let bad_reason = encode_remediation_request(&RemediationRequest {
+            request_id: 3,
+            op: RemediationOp::Rollback {
+                remediation_id: 1,
+                reason: "bad\u{2028}line".into(),
+            },
+        });
+        assert_eq!(
+            decode_remediation_request(&bad_reason),
+            Err(IpcError::BadReason)
+        );
+
+        for seed in 0u8..=32 {
+            let fuzz: Vec<u8> = (0..usize::from(seed))
+                .map(|i| seed.wrapping_mul(i as u8 + 7))
+                .collect();
+            let _ = decode_any_request(&fuzz);
+            let _ = decode_remediation_response(&fuzz);
+        }
     }
 }

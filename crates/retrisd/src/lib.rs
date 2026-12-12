@@ -9,6 +9,7 @@
 //! consumer in production.
 
 pub mod cursor_store;
+pub mod remediation;
 pub mod ssh_journal;
 pub mod ssh_journal_events;
 pub mod ssh_journal_parser;
