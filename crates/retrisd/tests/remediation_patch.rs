@@ -540,3 +540,42 @@ fn remediation_patch_rollback_readback_mismatch_fails() {
     assert_eq!(op(&mut c, &mut a, rollback(1)).ack, ACK_FAILED);
     assert_eq!(state_of(&c, 1), RemediationState::RollbackFailed);
 }
+
+#[test]
+fn remediation_patch_approve_survives_prune_index_shift() {
+    use retrisd::remediation::patch::PATCH_RETENTION_SECS;
+    let fx = Fx::new("prune-shift");
+    let p = fx.state_path();
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(
+        &p,
+        "RETRIS_PATCH_V1 2\n1|rolled_back|1|1|1000|1|1|40|0|0|curl=8.9.0-1.fc44|curl-8.8.0-1.fc44.x86_64|old\n",
+    )
+    .unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut c = RemediationCoordinator::open(fx.config(true), 10);
+    assert_eq!(c.patch_records().len(), 1);
+    let mut a = Audit::default();
+    let prop = propose(&mut c, &mut a);
+    assert_eq!(prop.ack, ACK_OK);
+    assert_eq!(prop.items[0].id, 2);
+
+    // Advance past PATCH_RETENTION_SECS so record 1 is pruned during approve(2)'s first persist().
+    let r = c.handle_ipc(
+        1000,
+        Path::new("/nonexistent"),
+        &RemediationRequest {
+            kind: ActionKind::PackagePatch,
+            request_id: 9,
+            op: approve(2),
+        },
+        1 + PATCH_RETENTION_SECS + 100,
+        &mut a,
+    );
+    assert_eq!(r.ack, ACK_OK);
+    assert_eq!(c.patch_records().len(), 1);
+    assert_eq!(c.patch_records()[0].id, 2);
+    assert_eq!(c.patch_records()[0].state, RemediationState::Verified);
+    assert_eq!(c.patch_records()[0].tx_id, Some(42));
+}

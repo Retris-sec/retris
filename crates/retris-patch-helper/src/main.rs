@@ -116,6 +116,11 @@ fn parse_max_tx_id(out: &str) -> Option<u64> {
         .max()
 }
 
+/// Returns `post` only when it represents a strictly newer transaction than `pre`.
+fn new_tx_id(pre: u64, post: Option<u64>) -> Option<u64> {
+    post.filter(|&id| id > pre)
+}
+
 fn run(args: &[String]) -> u8 {
     if !permitted() {
         return 2;
@@ -136,6 +141,17 @@ fn run(args: &[String]) -> u8 {
                 "--assumeno"
             });
             argv.extend(pkgs.iter().map(String::as_str));
+            let pre_tx = if mode == "upgrade" {
+                let Some(h_pre) = run_dnf5(&["history", "list"]) else {
+                    return 1;
+                };
+                if h_pre.code != Some(0) {
+                    return 1;
+                }
+                parse_max_tx_id(&h_pre.out).unwrap_or(0)
+            } else {
+                0
+            };
             let Some(r) = run_dnf5(&argv) else { return 1 };
             if mode == "dry-run" {
                 return u8::from(!dry_run_ok(&r));
@@ -146,7 +162,7 @@ fn run(args: &[String]) -> u8 {
             let Some(h) = run_dnf5(&["history", "list"]) else {
                 return 1;
             };
-            match (h.code, parse_max_tx_id(&h.out)) {
+            match (h.code, new_tx_id(pre_tx, parse_max_tx_id(&h.out))) {
                 (Some(0), Some(id)) => {
                     println!("tx_id={id}");
                     0
@@ -215,6 +231,15 @@ mod tests {
         let out = "ID Command line Date\n98 dnf update x 2026\n97 dnf install y 2026\n";
         assert_eq!(parse_max_tx_id(out), Some(98));
         assert_eq!(parse_max_tx_id("no ids here"), None);
+    }
+
+    #[test]
+    fn rejects_stale_or_unchanged_tx_id() {
+        assert_eq!(new_tx_id(98, Some(99)), Some(99));
+        assert_eq!(new_tx_id(98, Some(98)), None);
+        assert_eq!(new_tx_id(98, Some(97)), None);
+        assert_eq!(new_tx_id(0, Some(1)), Some(1));
+        assert_eq!(new_tx_id(98, None), None);
     }
 
     #[test]

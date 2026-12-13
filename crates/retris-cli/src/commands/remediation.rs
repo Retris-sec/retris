@@ -285,10 +285,22 @@ fn unreachable_op() -> RemediationOp {
     RemediationOp::Show { remediation_id: 1 }
 }
 
+fn read_timeout_for(args: &RemediationArgs) -> Duration {
+    match (args.kind, &args.action) {
+        (
+            ActionKind::PackagePatch,
+            RemediationActionCmd::Approve { .. }
+            | RemediationActionCmd::Rollback { .. }
+            | RemediationActionCmd::DryRun { .. },
+        ) => Duration::from_secs(915),
+        _ => Duration::from_secs(15),
+    }
+}
+
 fn exchange(args: &RemediationArgs, request_id: u64, frame: &[u8]) -> Result<()> {
     let mut stream = UnixStream::connect(&args.socket)
         .map_err(|_| Error::internal("cannot connect to daemon socket"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(read_timeout_for(args)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
     stream
         .write_all(frame)
@@ -647,5 +659,22 @@ mod tests {
         run_remediation(&args).unwrap();
         srv.join().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remediation_patch_timeout_matches_helper_budget() {
+        for sub in ["approve", "rollback", "dry-run"] {
+            let a = parse_remediation_args(&sv(&[sub, "--socket", "/s", "--kind", "patch", "1"]))
+                .unwrap();
+            assert_eq!(read_timeout_for(&a), Duration::from_secs(915), "{sub}");
+        }
+        let fw = parse_remediation_args(&sv(&["approve", "--socket", "/s", "1"])).unwrap();
+        assert_eq!(read_timeout_for(&fw), Duration::from_secs(15));
+        let list =
+            parse_remediation_args(&sv(&["list", "--socket", "/s", "--kind", "patch"])).unwrap();
+        assert_eq!(read_timeout_for(&list), Duration::from_secs(15));
+        let show = parse_remediation_args(&sv(&["show", "--socket", "/s", "--kind", "patch", "1"]))
+            .unwrap();
+        assert_eq!(read_timeout_for(&show), Duration::from_secs(15));
     }
 }

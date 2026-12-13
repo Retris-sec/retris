@@ -539,12 +539,7 @@ impl PatchCoordinator {
             );
             return denied(req.request_id, ACK_FAILED);
         }
-        let item = wire_item(self.data.records.last().expect("just pushed"));
-        RemediationResponse {
-            request_id: req.request_id,
-            ack: ACK_OK,
-            items: vec![item],
-        }
+        self.ok_item(req.request_id, id)
     }
 
     /// Handles `OP_REMED_*` `3..=8` requests of kind `PackagePatch`.
@@ -648,7 +643,9 @@ impl PatchCoordinator {
         r.reason = sanitise_summary(reason, MAX_SUMMARY_CHARS);
         r.updated_at = now;
         if !self.persist(now) {
-            self.data.records[i] = prev;
+            if let Some(j) = self.find(id) {
+                self.data.records[j] = prev;
+            }
             return denied(rid, ACK_FAILED);
         }
         self.ok_item(rid, id)
@@ -671,17 +668,18 @@ impl PatchCoordinator {
 
     fn fail_record(
         &mut self,
-        i: usize,
+        id: u64,
         actor: u32,
         now: u64,
         why: &str,
         audit: &mut dyn RemediationAuditSink,
     ) {
-        let id = self.data.records[i].id;
-        let r = &mut self.data.records[i];
-        r.state = RemediationState::Failed;
-        r.reason = sanitise_summary(why, MAX_SUMMARY_CHARS);
-        r.updated_at = now;
+        if let Some(i) = self.find(id) {
+            let r = &mut self.data.records[i];
+            r.state = RemediationState::Failed;
+            r.reason = sanitise_summary(why, MAX_SUMMARY_CHARS);
+            r.updated_at = now;
+        }
         let _ = audit.emit_remediation("patch_failed", Some(actor), id, None, why);
         let _ = self.persist(now);
     }
@@ -734,12 +732,17 @@ impl PatchCoordinator {
             r.updated_at = now;
         }
         if !self.persist(now) {
-            let r = &mut self.data.records[i];
-            r.state = RemediationState::PendingApproval;
-            r.pre_upgrade_nevra.clear();
+            if let Some(j) = self.find(id) {
+                let r = &mut self.data.records[j];
+                r.state = RemediationState::PendingApproval;
+                r.pre_upgrade_nevra.clear();
+            }
             return denied(rid, ACK_FAILED);
         }
 
+        let Some(i) = self.find(id) else {
+            return denied(rid, ACK_FAILED);
+        };
         let mut argv = vec!["upgrade"];
         let rec = self.data.records[i].clone();
         argv.extend(rec.proposal.names());
@@ -750,10 +753,10 @@ impl PatchCoordinator {
             _ => None,
         };
         let Some(tx) = tx else {
-            self.fail_record(i, actor, now, "dnf5 upgrade failed", audit);
+            self.fail_record(id, actor, now, "dnf5 upgrade failed", audit);
             return denied(rid, ACK_FAILED);
         };
-        {
+        if let Some(i) = self.find(id) {
             let r = &mut self.data.records[i];
             r.state = RemediationState::Executed;
             r.tx_id = Some(tx);
@@ -763,13 +766,18 @@ impl PatchCoordinator {
         let _ = audit.emit_remediation("patch_executed", Some(actor), id, None, "upgrade executed");
         let _ = self.persist(now);
 
+        let Some(i) = self.find(id) else {
+            return denied(rid, ACK_FAILED);
+        };
         match self.verify(&self.data.records[i].clone()) {
             Ok(reboot) => {
-                let r = &mut self.data.records[i];
-                r.state = RemediationState::Verified;
-                r.verified_at = Some(now);
-                r.reboot_required = reboot;
-                r.updated_at = now;
+                if let Some(i) = self.find(id) {
+                    let r = &mut self.data.records[i];
+                    r.state = RemediationState::Verified;
+                    r.verified_at = Some(now);
+                    r.reboot_required = reboot;
+                    r.updated_at = now;
+                }
                 let _ = audit.emit_remediation("patch_verified", Some(actor), id, None, "verified");
                 if !self.persist(now) {
                     return denied(rid, ACK_FAILED);
@@ -778,7 +786,7 @@ impl PatchCoordinator {
             }
             Err(why) => {
                 // tx_id retained so the operator may explicitly roll back.
-                self.fail_record(i, actor, now, why, audit);
+                self.fail_record(id, actor, now, why, audit);
                 denied(rid, ACK_FAILED)
             }
         }
