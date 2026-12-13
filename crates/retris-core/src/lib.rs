@@ -31,6 +31,7 @@ pub mod exposure;
 pub mod firewall;
 pub mod ipc;
 pub mod monitor;
+pub mod remediation;
 /// Synthetic SSH journal fixtures (TASK-013). Test-only: compiled for
 /// this crate's tests and, via the `test-fixtures` feature, for the
 /// `retrisd` integration tests. Not part of the product surface.
@@ -59,16 +60,26 @@ pub use firewall::{
     PROD_NFT_PATH,
 };
 pub use ipc::{
-    ack_message, decode_request, decode_response, encode_request, encode_response, validate_reason,
-    FirewallOp, IpcError, OpResponse, Request, ACK_DENIED, ACK_FAILED, ACK_INVALID, ACK_OK,
-    HEADER_LEN, MAX_REASON_CHARS, MAX_REQUEST_BYTES, OP_BLOCK_APPLY, OP_BLOCK_REMOVE,
-    PROTOCOL_MAGIC, PROTOCOL_VERSION,
+    ack_message, decode_any_request, decode_remediation_request, decode_remediation_response,
+    decode_request, decode_response, encode_remediation_request, encode_remediation_response,
+    encode_request, encode_response, validate_reason, FirewallOp, IpcError, IpcRequest, OpResponse,
+    RemediationOp, RemediationRequest, RemediationResponse, RemediationWireItem, Request,
+    ACK_DENIED, ACK_FAILED, ACK_INVALID, ACK_OK, HEADER_LEN, MAX_REASON_CHARS,
+    MAX_REMED_LIST_LIMIT, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OP_BLOCK_APPLY, OP_BLOCK_REMOVE,
+    OP_REMED_APPROVE, OP_REMED_DRY_RUN, OP_REMED_LIST, OP_REMED_REJECT, OP_REMED_ROLLBACK,
+    OP_REMED_SHOW, PROTOCOL_MAGIC, PROTOCOL_VERSION,
 };
 pub use monitor::{
     current_timestamp_pub, is_counting_rule, iso8601_pub, scan_connections, scan_owners,
     ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, FirewallContext, JsonlContext,
     JsonlEvent, OwnerResolution, PolicyEngine, PolicyMatch, PolicyRule, ScanResult, ScanSummary,
     MAX_SCAN_OUTPUT_BYTES, MAX_TRACKED_CONNECTIONS,
+};
+
+pub use remediation::{
+    enrich_detection, sanitise_summary, DetectionInput, RemediationAction, RemediationContext,
+    RemediationId, RemediationRecord, RemediationState, VerificationResult, MAX_BLAST_RADIUS_CHARS,
+    MAX_SUMMARY_CHARS,
 };
 
 /// The version of the Retris workspace.

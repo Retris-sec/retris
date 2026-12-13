@@ -51,11 +51,14 @@ use retris_core::{
     FirewallOp, Request, Result, DEFAULT_BLOCK_DURATION_SECS,
 };
 
+mod commands;
+use commands::remediation::{parse_remediation_args, run_remediation, RemediationArgs};
+
 const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log \
      <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket \
      <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason \
      <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> \
-     [--reason <text>]]";
+     [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...]";
 
 /// The commands this CLI understands. Binary-private: parsing is
 /// an internal detail, not a public contract.
@@ -68,6 +71,7 @@ enum Command {
     ReportHostExposureSummary { top: Option<String> },
     Block(BlockArgs),
     Unblock(BlockArgs),
+    Remediation(RemediationArgs),
 }
 
 /// Operator firewall request arguments (TASK-011). Raw spellings
@@ -126,6 +130,7 @@ fn run(args: &[String]) -> std::result::Result<(), RunFailure> {
         Command::ReportHostExposureSummary { top } => report_host_exposure_summary(top.as_deref())?,
         Command::Block(args) => firewall_op(FirewallOp::Apply, &args)?,
         Command::Unblock(args) => firewall_op(FirewallOp::Remove, &args)?,
+        Command::Remediation(args) => run_remediation(&args)?,
     }
     Ok(())
 }
@@ -157,6 +162,9 @@ fn parse(args: &[String]) -> Result<Command> {
             } else {
                 Command::Unblock(args)
             })
+        }
+        [cmd, rest @ ..] if cmd == "remediation" => {
+            Ok(Command::Remediation(parse_remediation_args(rest)?))
         }
         _ => Err(Error::usage("invalid arguments")),
     }

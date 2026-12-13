@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use retris_core::ipc::{
-    decode_request, encode_response, FirewallOp, OpResponse, Request, ACK_FAILED, ACK_INVALID,
-    ACK_OK, MAX_REQUEST_BYTES,
+    decode_any_request, encode_remediation_response, encode_response, FirewallOp, IpcRequest,
+    OpResponse, RemediationResponse, Request, ACK_DENIED, ACK_FAILED, ACK_INVALID, ACK_OK,
+    MAX_REQUEST_BYTES,
 };
 use retris_core::{
     add_element_argv, delete_element_argv, ensure_chain_argv, ensure_rule_argv, ensure_set_argv,
@@ -33,6 +34,7 @@ use retris_core::{
     BlockRequest, DaemonConfig, Error, FirewallContext, JsonlContext, JsonlEvent, LockoutContext,
     MAX_NFT_OUTPUT_BYTES, PROD_NFT_PATH,
 };
+use retrisd::remediation::{RemediationAuditSink, RemediationCoordinator};
 
 use crate::{emit_audit, source_root, Output};
 
@@ -554,20 +556,58 @@ fn reap_expired(config: &DaemonConfig, audit: &Arc<Mutex<Output>>) {
 /// the listener for the process lifetime. Binding failure is
 /// logged to stderr and the daemon continues detection-only —
 /// the privileged channel never takes the scan loop down with it.
-pub fn spawn(config: &DaemonConfig, socket_path: String, audit_output: Output) {
+pub fn spawn(
+    config: &DaemonConfig,
+    socket_path: String,
+    audit_output: Output,
+    remediation: Option<Arc<Mutex<RemediationCoordinator>>>,
+) {
     let config = config.clone();
     let audit = Arc::new(Mutex::new(audit_output));
     std::thread::spawn(move || {
-        if let Err(e) = serve(&config, &socket_path, &audit) {
+        if let Err(e) = serve(&config, &socket_path, &audit, remediation.as_ref()) {
             eprintln!("error: ipc listener failed: {e}");
         }
     });
+}
+
+struct IpcRemedAudit<'a>(&'a Arc<Mutex<Output>>);
+
+impl RemediationAuditSink for IpcRemedAudit<'_> {
+    fn emit_remediation(
+        &mut self,
+        event_type: &str,
+        actor_uid: Option<u32>,
+        remediation_id: u64,
+        block: Option<&BlockRequest>,
+        summary: &str,
+    ) -> retris_core::Result<()> {
+        let mut out = self
+            .0
+            .lock()
+            .map_err(|_| Error::internal("audit lock poisoned"))?;
+        let fw = block.map(|b| fw_context(actor_uid, b));
+        let mut ev = audit_event(
+            event_type,
+            fw.unwrap_or(FirewallContext {
+                actor_uid,
+                source: String::new(),
+                protocol: String::new(),
+                port: 0,
+                duration_secs: 0,
+            }),
+        );
+        ev.rule_id = Some(format!("remediation_id={remediation_id}"));
+        let _ = summary;
+        emit_audit(&mut out, &ev)
+    }
 }
 
 fn serve(
     config: &DaemonConfig,
     socket_path: &str,
     audit: &Arc<Mutex<Output>>,
+    remediation: Option<&Arc<Mutex<RemediationCoordinator>>>,
 ) -> Result<(), Error> {
     let path = Path::new(socket_path);
     if let Some(parent) = path.parent() {
@@ -597,7 +637,7 @@ fn serve(
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
-                let _ = handle_connection(config, &root, audit, stream);
+                let _ = handle_connection(config, &root, audit, remediation, stream);
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(50));
@@ -619,6 +659,7 @@ fn handle_connection(
     config: &DaemonConfig,
     root: &Path,
     audit: &Arc<Mutex<Output>>,
+    remediation: Option<&Arc<Mutex<RemediationCoordinator>>>,
     mut stream: UnixStream,
 ) -> Result<(), ()> {
     let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
@@ -682,7 +723,7 @@ fn handle_connection(
         return Ok(());
     }
 
-    let req = match decode_request(&frame) {
+    let req = match decode_any_request(&frame) {
         Ok(r) => r,
         Err(_) => {
             let _ = stream.write_all(&encode_response(&OpResponse {
@@ -693,11 +734,37 @@ fn handle_connection(
         }
     };
 
-    let ack = handle_firewall_op(config, root, audit, &cred, &req);
-    let _ = stream.write_all(&encode_response(&OpResponse {
-        request_id: req.request_id,
-        ack,
-    }));
+    match req {
+        IpcRequest::Firewall(fw_req) => {
+            let ack = handle_firewall_op(config, root, audit, &cred, &fw_req);
+            let _ = stream.write_all(&encode_response(&OpResponse {
+                request_id: fw_req.request_id,
+                ack,
+            }));
+        }
+        IpcRequest::Remediation(rem_req) => {
+            let resp = match remediation {
+                Some(coord_lock) => match coord_lock.lock() {
+                    Ok(mut coord) => {
+                        let now = retris_core::current_timestamp_pub();
+                        let mut sink = IpcRemedAudit(audit);
+                        coord.handle_ipc(cred.uid, root, &rem_req, now, &mut sink)
+                    }
+                    Err(_) => RemediationResponse {
+                        request_id: rem_req.request_id,
+                        ack: ACK_FAILED,
+                        items: Vec::new(),
+                    },
+                },
+                None => RemediationResponse {
+                    request_id: rem_req.request_id,
+                    ack: ACK_DENIED,
+                    items: Vec::new(),
+                },
+            };
+            let _ = stream.write_all(&encode_remediation_response(&resp));
+        }
+    }
     let _ = stream.flush();
     Ok(())
 }

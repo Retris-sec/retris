@@ -70,10 +70,26 @@ pub struct DaemonConfig {
     /// `ssh_journal_enabled` is true.
     #[serde(default)]
     pub ssh_cursor_path: Option<String>,
+    /// Administrator opt-in for TASK-015 remediation IPC operations.
+    /// Default false: all remediation requests are denied and audited.
+    #[serde(default)]
+    pub remediation_enabled: bool,
+    /// Daemon-owned Class A Remediation State Store path (TASK-015).
+    /// Required when `remediation_enabled` is true.
+    #[serde(default)]
+    pub remediation_state_path: Option<String>,
+    /// Async background observation window in seconds (TASK-015 D-015-05,
+    /// bounded `5..=120`, default `30`).
+    #[serde(default = "default_remediation_verify_window")]
+    pub remediation_verify_window_secs: u64,
 }
 
 fn default_scan_interval() -> u64 {
     DEFAULT_SCAN_INTERVAL_SECS
+}
+
+fn default_remediation_verify_window() -> u64 {
+    30
 }
 
 impl DaemonConfig {
@@ -89,6 +105,12 @@ impl DaemonConfig {
         }
         if self.ssh_journal_enabled && self.ssh_cursor_path.is_none() {
             return Err(Error::usage("ssh cursor path required"));
+        }
+        if self.remediation_enabled && self.remediation_state_path.is_none() {
+            return Err(Error::usage("remediation state path required"));
+        }
+        if !(5..=120).contains(&self.remediation_verify_window_secs) {
+            return Err(Error::usage("remediation verify window out of range"));
         }
         Ok(())
     }
@@ -1285,6 +1307,9 @@ mod tests {
             ssh_journal_enabled: false,
             journalctl_path: None,
             ssh_cursor_path: None,
+            remediation_enabled: false,
+            remediation_state_path: None,
+            remediation_verify_window_secs: 30,
         };
         assert!(config.validate().is_ok());
     }
@@ -1301,6 +1326,9 @@ mod tests {
             ssh_journal_enabled: false,
             journalctl_path: None,
             ssh_cursor_path: None,
+            remediation_enabled: false,
+            remediation_state_path: None,
+            remediation_verify_window_secs: 30,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1318,6 +1346,9 @@ mod tests {
             ssh_journal_enabled: false,
             journalctl_path: None,
             ssh_cursor_path: None,
+            remediation_enabled: false,
+            remediation_state_path: None,
+            remediation_verify_window_secs: 30,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);

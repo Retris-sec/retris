@@ -22,9 +22,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use retris_core::{
-    ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, JsonlContext, JsonlEvent,
-    PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
+    BlockRequest, ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, FirewallContext,
+    JsonlContext, JsonlEvent, PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary,
+    MAX_SCAN_OUTPUT_BYTES,
 };
+use retrisd::remediation::{RemediationAuditSink, RemediationCoordinator};
 use retrisd::ssh_journal::{
     AuditSink, PollOutcome, SshJournalConfig, SshJournalMonitor, PROD_JOURNALCTL_PATH,
 };
@@ -67,19 +69,49 @@ fn run(args: &[String]) -> Result<()> {
         None => Output::Stdout,
     };
 
+    let mut output = output;
+    let remediation = if config.remediation_enabled {
+        let now = retris_core::current_timestamp_pub();
+        let coord = RemediationCoordinator::open(config.clone(), now);
+        if coord.was_corrupt_on_load() {
+            eprintln!("warning: corrupt remediation state store quarantined");
+            let mut sink = LoopRemedAudit(&mut output);
+            let _ = sink.emit_remediation(
+                "remediation_failed",
+                None,
+                0,
+                None,
+                "corrupt remediation state store quarantined",
+            );
+        }
+        Some(Arc::new(std::sync::Mutex::new(coord)))
+    } else {
+        None
+    };
+
     // TASK-011: privileged IPC channel. Disabled unless the
     // administrator configured a socket path (detection-only
     // deployment needs no socket and no privilege). The scan
     // loop below never calls into the IPC thread (AC3).
     if let Some(ref socket_path) = config.ipc_socket_path {
         let audit_output = output.clone_shared()?;
-        ipc::spawn(&config, socket_path.clone(), audit_output);
+        ipc::spawn(
+            &config,
+            socket_path.clone(),
+            audit_output,
+            remediation.clone(),
+        );
     }
 
     // Run daemon loop with signal handling
-    let mut output = output;
     let mut ssh_monitor = build_ssh_monitor(&config)?;
-    let result = run_daemon_loop(&config, &engine, &mut output, &mut ssh_monitor);
+    let result = run_daemon_loop(
+        &config,
+        &engine,
+        &mut output,
+        &mut ssh_monitor,
+        remediation.as_ref(),
+    );
     flush_output(&mut output);
 
     match result {
@@ -253,12 +285,56 @@ impl AuditSink for SshAuditSink<'_> {
     }
 }
 
+struct LoopRemedAudit<'a>(&'a mut Output);
+
+impl RemediationAuditSink for LoopRemedAudit<'_> {
+    fn emit_remediation(
+        &mut self,
+        event_type: &str,
+        actor_uid: Option<u32>,
+        remediation_id: u64,
+        block: Option<&BlockRequest>,
+        summary: &str,
+    ) -> Result<()> {
+        let fw = block.map(|b| FirewallContext {
+            actor_uid,
+            source: b.source.to_string(),
+            protocol: b.protocol.name().to_string(),
+            port: b.port,
+            duration_secs: b.duration_secs,
+        });
+        let _ = summary;
+        let ev = JsonlEvent {
+            timestamp: retris_core::iso8601_pub(retris_core::current_timestamp_pub()),
+            event_type: event_type.to_string(),
+            rule_id: Some(format!("remediation_id={remediation_id}")),
+            severity: None,
+            summary: None,
+            firewall: fw,
+            context: JsonlContext {
+                protocol: String::new(),
+                local_addr: String::new(),
+                local_port: 0,
+                remote_addr: String::new(),
+                remote_port: 0,
+                pid: None,
+                comm: None,
+                inode: 0,
+                exposure_class: String::new(),
+                is_listen: false,
+            },
+        };
+        emit_audit(self.0, &ev)
+    }
+}
+
 /// Daemon loop with periodic scanning and signal handling.
 fn run_daemon_loop(
     config: &DaemonConfig,
     engine: &PolicyEngine,
     output: &mut Output,
     ssh_monitor: &mut Option<SshJournalMonitor>,
+    remediation: Option<&Arc<std::sync::Mutex<RemediationCoordinator>>>,
 ) -> Result<()> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_clone = shutdown.clone();
@@ -329,6 +405,49 @@ fn run_daemon_loop(
                 PollOutcome::Unavailable | PollOutcome::AuditWriteFailed
             ) {
                 eprintln!("warning: ssh journal poll incomplete");
+            }
+        }
+
+        // TASK-015: propose pending_approval remediations from policy_match
+        // events (never executes nft automatically) + Stage 2 async verify.
+        if let Some(coord_lock) = remediation {
+            if let Ok(mut coord) = coord_lock.try_lock() {
+                let now = retris_core::current_timestamp_pub();
+                let root = source_root();
+                let mut sink = LoopRemedAudit(&mut *output);
+                for event in &events {
+                    if event.event_type != "policy_match" {
+                        continue;
+                    }
+                    let Ok(remote_addr) = event.context.remote_addr.parse::<std::net::Ipv4Addr>()
+                    else {
+                        continue;
+                    };
+                    let Ok(protocol) = retris_core::BlockProtocol::parse(&event.context.protocol)
+                    else {
+                        continue;
+                    };
+                    let port = if event.context.remote_port > 0 {
+                        event.context.remote_port
+                    } else {
+                        event.context.local_port
+                    };
+                    if port == 0 {
+                        continue;
+                    }
+                    let input = retris_core::DetectionInput::PolicyAlert {
+                        rule_id: event.rule_id.clone().unwrap_or_default(),
+                        severity: event
+                            .severity
+                            .clone()
+                            .unwrap_or_else(|| "medium".to_string()),
+                        remote_addr,
+                        protocol,
+                        remote_port: port,
+                    };
+                    let _ = coord.propose_from_detection(&input, 0, &root, now, &mut sink);
+                }
+                coord.tick_async_verify(now, &mut sink);
             }
         }
 
