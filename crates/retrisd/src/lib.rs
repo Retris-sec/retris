@@ -8,12 +8,17 @@
 //! the daemon's TASK-013 behaviour and the binary is their only
 //! consumer in production.
 
+pub mod cloud_sync;
 pub mod cursor_store;
 pub mod remediation;
 pub mod ssh_journal;
 pub mod ssh_journal_events;
 pub mod ssh_journal_parser;
 
+pub use cloud_sync::{
+    format_cloud_sync_event_jsonl, CloudSyncConfig, CloudSyncHandle, CloudSyncOutcome,
+    CloudSyncSnapshot, CloudSyncWorker,
+};
 pub use cursor_store::{CursorLoad, CursorStore, CURSOR_FILE_MODE, CURSOR_MAX_BYTES};
 pub use ssh_journal::{
     poll_argv, probe_argv, seed_argv, AuditSink, PollOutcome, SourceState, SshJournalConfig,

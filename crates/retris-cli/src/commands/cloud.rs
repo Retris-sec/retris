@@ -1,13 +1,14 @@
 //! Unprivileged opt-in cloud sync CLI (`retris-cli cloud`, TASK-023).
 
 use std::env;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::fs;
 use std::path::{Path, PathBuf};
-#[allow(clippy::disallowed_types)]
-use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use retris_core::cloud::transport::{
+    generate_nonce_hex, invoke_curl_post, read_os_release, read_uptime_secs, DEFAULT_CURL_PATH,
+};
 use retris_core::cloud::{
     compute_state_hash, encode_ingest_batch, load_credentials, render_status_json,
     render_status_text, save_credentials, sign_request_hmac, validate_uuid, CloudCredentials,
@@ -16,7 +17,6 @@ use retris_core::cloud::{
 use retris_core::vuln::sync::{format_rfc3339_utc, validate_source_url};
 use retris_core::{Error, ErrorKind, Result, VERSION};
 
-const DEFAULT_CURL_PATH: &str = "/usr/bin/curl";
 const DEFAULT_TIMEOUT_SECS: u64 = 15;
 const MAX_TIMEOUT_SECS: u64 = 120;
 
@@ -425,116 +425,6 @@ pub fn run_cloud(args: &CloudArgs) -> Result<String> {
             })
         }
     }
-}
-
-fn generate_nonce_hex() -> Result<String> {
-    let mut f = File::open("/dev/urandom")
-        .map_err(|e| Error::new(ErrorKind::Internal, format!("open /dev/urandom: {e}")))?;
-    let mut buf = [0u8; 16];
-    f.read_exact(&mut buf)
-        .map_err(|e| Error::new(ErrorKind::Internal, format!("read /dev/urandom: {e}")))?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(32);
-    for b in buf {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-fn invoke_curl_post(
-    curl_bin: &Path,
-    url: &str,
-    timeout_secs: u64,
-    host_id: &str,
-    timestamp: u64,
-    nonce: &str,
-    signature: &str,
-    raw_body: &[u8],
-) -> Result<u16> {
-    let mut cmd = Command::new(curl_bin);
-    cmd.env_clear().env("PATH", "/usr/bin:/bin").arg("-sS");
-    if url.starts_with("https://") {
-        cmd.arg("--tlsv1.3");
-    }
-    cmd.arg("--max-time")
-        .arg(timeout_secs.to_string())
-        .arg("-w")
-        .arg("\n%{http_code}")
-        .arg("-X")
-        .arg("POST")
-        .arg("-H")
-        .arg("Content-Type: application/json")
-        .arg("-H")
-        .arg(format!("X-Retris-Host-Id: {host_id}"))
-        .arg("-H")
-        .arg(format!("X-Retris-Timestamp: {timestamp}"))
-        .arg("-H")
-        .arg(format!("X-Retris-Nonce: {nonce}"))
-        .arg("-H")
-        .arg(format!("X-Retris-Signature: {signature}"))
-        .arg("--data-binary")
-        .arg("@-")
-        .arg(url)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| Error::new(ErrorKind::Internal, format!("spawn curl: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(raw_body)
-            .map_err(|e| Error::new(ErrorKind::Internal, format!("write curl stdin: {e}")))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| Error::new(ErrorKind::Internal, format!("wait curl: {e}")))?;
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::new(
-            ErrorKind::Internal,
-            format!("curl transport failed: {}", err_msg.trim()),
-        ));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let code_str = stdout.lines().last().unwrap_or("").trim();
-    code_str.parse::<u16>().map_err(|_| {
-        Error::new(
-            ErrorKind::Internal,
-            format!("unexpected curl HTTP status output: {code_str}"),
-        )
-    })
-}
-
-fn read_os_release() -> (String, String) {
-    let Ok(raw) = fs::read_to_string("/etc/os-release") else {
-        return ("linux".to_string(), "unknown".to_string());
-    };
-    let mut id = "linux".to_string();
-    let mut ver = "unknown".to_string();
-    for line in raw.lines() {
-        if let Some(v) = line.strip_prefix("ID=") {
-            id = v.trim_matches('"').to_string();
-        } else if let Some(v) = line.strip_prefix("VERSION_ID=") {
-            ver = v.trim_matches('"').to_string();
-        }
-    }
-    (id, ver)
-}
-
-fn read_uptime_secs() -> u64 {
-    let Ok(raw) = fs::read_to_string("/proc/uptime") else {
-        return 0;
-    };
-    raw.split_whitespace()
-        .next()
-        .and_then(|v| v.split('.').next())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]
