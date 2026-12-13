@@ -8,6 +8,8 @@ pub mod advisory;
 pub mod evr;
 pub mod inventory;
 pub mod report;
+pub mod sha256;
+pub mod sync;
 
 pub use advisory::{
     parse_advisory_bundle, parse_rfc3339_utc, AdvisoryBundle, AdvisoryRecord, AffectedPackage,
@@ -21,6 +23,12 @@ pub use inventory::{
 pub use report::{
     evaluate_vulnerabilities, render_json, render_text, sanitise_text, Confidence, ReportStatus,
     VulnAsset, VulnEvidence, VulnFindingDetail, VulnReport, VulnReportEntry, VulnRiskContext,
+};
+pub use sha256::{digests_equal, parse_sha256_file_content, parse_sha256_hex, sha256_hex};
+pub use sync::{
+    load_verified_cached_bundle, open_secure_file_readonly, render_sync_json, render_sync_text,
+    validate_source_url, verify_and_promote_bundle, CacheMetadata, SyncOutcome, CURL_USER_AGENT,
+    DEFAULT_SYNC_TIMEOUT_SECS, MAX_SHA256_FILE_BYTES, MAX_SYNC_TIMEOUT_SECS, PROD_CURL_PATH,
 };
 
 /// Maximum bytes read from `rpm -qa` stdout.

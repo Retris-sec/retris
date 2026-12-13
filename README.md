@@ -308,6 +308,26 @@ oldest surviving entry, so the daemon detects the gap with an explicit cursor
 resolvability read instead. The probe skips itself where the journal is unreadable, so
 the Ubuntu CI job stays green.
 
+## Opt-in advisory feed sync & offline vulnerability report (TASK-017, TASK-018)
+
+```sh
+# 1. Opt-in download & SHA-256 verification into Class A (0700/0600) user cache:
+cargo run -p retris-cli -- sync-advisories \
+  --source-url https://example.org/fedora44-advisories.json \
+  --sha256 <64-hex>
+
+# 2. Offline vulnerability report from verified cache (or --advisories <path>):
+cargo run -p retris-cli -- report-vulnerabilities --cache-dir ~/.cache/retris/advisories
+```
+
+`sync-advisories` executes `/usr/bin/curl` with strict HTTPS-only,
+zero-redirect (`--max-redirs 0`), and `16 MiB` response caps, validates
+against SSRF/query-string leaks, verifies the pinned SHA-256 digest and
+`schema_version: 1` bundle before atomic promotion, and preserves a
+last-known-good (`bundle.lkg.data`) backup. `report-vulnerabilities`
+remains 100% offline and fails closed on cache tampering, broad
+permissions, symlinks, or stale feeds (`> 30 days` without `--allow-stale`).
+
 ## Building
 
 ```sh
