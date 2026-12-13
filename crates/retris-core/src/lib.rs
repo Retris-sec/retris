@@ -30,6 +30,7 @@ pub mod detection;
 pub mod error;
 pub mod exposure;
 pub mod firewall;
+pub mod hardening;
 pub mod ipc;
 pub mod monitor;
 pub mod remediation;
