@@ -1,7 +1,7 @@
 //! Vulnerability matching, staleness evaluation, deduplication, and rendering (TASK-017).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::error::{Error, Result};
 use crate::exposure::{ExposureClass, SocketProtocol};
@@ -196,79 +196,93 @@ pub fn evaluate_vulnerabilities(
         (ReportStatus::Verified, false)
     };
 
+    // Pre-index installed packages by name and source RPM name for O(P + A) lookup.
+    let mut by_name: HashMap<&str, Vec<&InstalledPackage>> = HashMap::with_capacity(packages.len());
+    let mut by_source_rpm: HashMap<&str, Vec<&InstalledPackage>> = HashMap::new();
+    for pkg in packages {
+        by_name.entry(pkg.name.as_str()).or_default().push(pkg);
+        if let Some(ref srpm) = pkg.source_rpm_name {
+            by_source_rpm.entry(srpm.as_str()).or_default().push(pkg);
+        }
+    }
+
     // Deduplicate by deterministic key (advisory_id, package_nevra).
     let mut dedup: BTreeMap<(String, String), VulnReportEntry> = BTreeMap::new();
 
     for adv in &bundle.advisories {
         for aff in &adv.affected_packages {
+            let name_matches = aff.name.as_deref().and_then(|n| by_name.get(n));
+            let srpm_matches = aff
+                .source_rpm_name
+                .as_deref()
+                .and_then(|s| by_source_rpm.get(s));
+            if name_matches.is_none() && srpm_matches.is_none() {
+                continue;
+            }
+
             let fixed_evr = Evr {
                 epoch: aff.fixed_epoch,
                 version: aff.fixed_version.clone(),
                 release: aff.fixed_release.clone(),
             };
 
-            for pkg in packages {
-                if let Some(ref req_arch) = aff.arch {
-                    if !req_arch.is_empty() && req_arch != &pkg.arch && req_arch != "noarch" {
-                        continue;
-                    }
-                }
-
-                let confidence = if aff.name.as_deref() == Some(pkg.name.as_str()) {
-                    Some(Confidence::ExactDistroEvr)
-                } else if aff.source_rpm_name.is_some()
-                    && aff.source_rpm_name == pkg.source_rpm_name
-                {
-                    Some(Confidence::SourceRpmMatch)
-                } else {
-                    None
-                };
-
-                let Some(conf) = confidence else {
+            let groups = [
+                (name_matches, Confidence::ExactDistroEvr),
+                (srpm_matches, Confidence::SourceRpmMatch),
+            ];
+            for (maybe_pkgs, conf) in groups {
+                let Some(candidates) = maybe_pkgs else {
                     continue;
                 };
+                for &pkg in candidates {
+                    if let Some(ref req_arch) = aff.arch {
+                        if !req_arch.is_empty() && req_arch != &pkg.arch && req_arch != "noarch" {
+                            continue;
+                        }
+                    }
 
-                if compare_evr(&pkg.evr(), &fixed_evr) == Ordering::Less {
-                    let nevra = pkg.nevra();
-                    let key = (adv.advisory_id.clone(), nevra.clone());
-                    let entry = VulnReportEntry {
-                        asset: VulnAsset {
-                            package_nevra: nevra,
-                            name: pkg.name.clone(),
-                            source_rpm: pkg.sourcerpm.clone(),
-                            arch: pkg.arch.clone(),
-                        },
-                        evidence: VulnEvidence {
-                            advisory_id: adv.advisory_id.clone(),
-                            source: bundle.source.clone(),
-                            feed_timestamp: bundle.generated_at_utc.clone(),
-                            fixed_evr: fixed_evr.format_evr(),
-                        },
-                        finding: VulnFindingDetail {
-                            cve_ids: adv.cve_ids.clone(),
-                            severity: adv.severity,
-                            confidence: conf,
-                        },
-                        risk_context: VulnRiskContext {
-                            staleness_warning,
-                            exposure_correlated: false,
-                            local_binding_only: false,
-                            exposed_sockets: Vec::new(),
-                            kev: None,
-                            epss: None,
-                        },
-                    };
-                    dedup
-                        .entry(key)
-                        .and_modify(|existing| {
-                            // Prefer ExactDistroEvr over SourceRpmMatch on collision.
-                            if existing.finding.confidence == Confidence::SourceRpmMatch
-                                && entry.finding.confidence == Confidence::ExactDistroEvr
-                            {
-                                *existing = entry.clone();
-                            }
-                        })
-                        .or_insert(entry);
+                    if compare_evr(&pkg.evr(), &fixed_evr) == Ordering::Less {
+                        let nevra = pkg.nevra();
+                        let key = (adv.advisory_id.clone(), nevra.clone());
+                        let entry = VulnReportEntry {
+                            asset: VulnAsset {
+                                package_nevra: nevra,
+                                name: pkg.name.clone(),
+                                source_rpm: pkg.sourcerpm.clone(),
+                                arch: pkg.arch.clone(),
+                            },
+                            evidence: VulnEvidence {
+                                advisory_id: adv.advisory_id.clone(),
+                                source: bundle.source.clone(),
+                                feed_timestamp: bundle.generated_at_utc.clone(),
+                                fixed_evr: fixed_evr.format_evr(),
+                            },
+                            finding: VulnFindingDetail {
+                                cve_ids: adv.cve_ids.clone(),
+                                severity: adv.severity,
+                                confidence: conf,
+                            },
+                            risk_context: VulnRiskContext {
+                                staleness_warning,
+                                exposure_correlated: false,
+                                local_binding_only: false,
+                                exposed_sockets: Vec::new(),
+                                kev: None,
+                                epss: None,
+                            },
+                        };
+                        dedup
+                            .entry(key)
+                            .and_modify(|existing| {
+                                // Prefer ExactDistroEvr over SourceRpmMatch on collision.
+                                if existing.finding.confidence == Confidence::SourceRpmMatch
+                                    && entry.finding.confidence == Confidence::ExactDistroEvr
+                                {
+                                    *existing = entry.clone();
+                                }
+                            })
+                            .or_insert(entry);
+                    }
                 }
             }
         }

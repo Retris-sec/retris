@@ -50,7 +50,12 @@ pub fn parse_enrichment_bundle(bytes: &[u8]) -> Result<BTreeMap<String, Enrichme
         ));
     }
 
-    let raw: RawEnrichmentBundle = serde_yaml::from_slice(bytes)
+    let raw: RawEnrichmentBundle =
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
+            serde_json::from_slice(bytes).or_else(|_| serde_yaml::from_slice(bytes))
+        } else {
+            serde_yaml::from_slice(bytes)
+        }
         .map_err(|_| Error::internal("malformed enrichment bundle"))?;
 
     if raw.schema_version != ENRICHMENT_SCHEMA_VERSION {

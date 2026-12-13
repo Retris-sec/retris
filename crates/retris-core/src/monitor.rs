@@ -705,14 +705,16 @@ pub struct Delta {
 /// the returned delta. A failed scan must not call `observe` at all —
 /// that is how "scan failure" stays distinct from "everything closed".
 pub struct ConnectionTracker {
-    /// Key -> (last-seen entry snapshot, last-seen scan time).
-    tracked: BTreeMap<ConnectionKey, (ConnectionEntry, u64)>,
+    /// Key -> (last-seen entry snapshot, last-seen scan time, last-seen scan generation).
+    tracked: BTreeMap<ConnectionKey, (ConnectionEntry, u64, u64)>,
+    scan_gen: u64,
 }
 
 impl ConnectionTracker {
     pub fn new() -> Self {
         ConnectionTracker {
             tracked: BTreeMap::new(),
+            scan_gen: 0,
         }
     }
 
@@ -733,24 +735,29 @@ impl ConnectionTracker {
     /// the scan are evicted by oldest `last_seen`, tie-break ascending key.
     pub fn observe(&mut self, scan: &[ConnectionEntry], now: u64) -> Delta {
         let mut delta = Delta::default();
-        let mut present: BTreeSet<ConnectionKey> = BTreeSet::new();
-        // New keys collected here; pushed to `opened` after the loop in key
-        // order, so opened is sorted regardless of scan input order.
-        let mut opened_keys: BTreeSet<ConnectionKey> = BTreeSet::new();
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        if self.scan_gen == 0 {
+            self.scan_gen = 1;
+        }
+        let gen = self.scan_gen;
+        // New keys collected here; sorted and pushed to `opened` after the loop
+        // in key order, so opened is sorted regardless of scan input order.
+        let mut opened_keys: Vec<ConnectionKey> = Vec::new();
 
         for entry in scan {
             let key = ConnectionKey::from(entry);
-            if !present.insert(key) {
-                continue; // duplicate key within one scan: first wins
-            }
             match self.tracked.get_mut(&key) {
-                Some((snapshot, last_seen)) => {
+                Some((snapshot, last_seen, last_gen)) => {
+                    if *last_gen == gen {
+                        continue; // duplicate key within one scan: first wins
+                    }
                     *snapshot = entry.clone();
                     *last_seen = now;
+                    *last_gen = gen;
                 }
                 None => {
-                    self.tracked.insert(key, (entry.clone(), now));
-                    opened_keys.insert(key);
+                    self.tracked.insert(key, (entry.clone(), now, gen));
+                    opened_keys.push(key);
                 }
             }
         }
@@ -761,7 +768,7 @@ impl ConnectionTracker {
             let mut by_age: Vec<(u64, ConnectionKey)> = self
                 .tracked
                 .iter()
-                .map(|(k, (_, seen))| (*seen, *k))
+                .map(|(k, (_, seen, _))| (*seen, *k))
                 .collect();
             by_age.sort();
             let excess = self.tracked.len() - MAX_TRACKED_CONNECTIONS;
@@ -775,20 +782,21 @@ impl ConnectionTracker {
         // `closed` comes out sorted.
         let gone: Vec<ConnectionKey> = self
             .tracked
-            .keys()
-            .filter(|k| !present.contains(k))
-            .copied()
+            .iter()
+            .filter(|(_, (_, _, last_gen))| *last_gen != gen)
+            .map(|(k, _)| *k)
             .collect();
         for key in gone {
-            if let Some((snapshot, _)) = self.tracked.remove(&key) {
+            if let Some((snapshot, _, _)) = self.tracked.remove(&key) {
                 delta.closed.push(snapshot);
             }
         }
 
         // Materialise `opened` from the live map (entries evicted above in
         // this same call must not appear), ascending by key.
+        opened_keys.sort_unstable();
         for key in &opened_keys {
-            if let Some((snapshot, _)) = self.tracked.get(key) {
+            if let Some((snapshot, _, _)) = self.tracked.get(key) {
                 delta.opened.push(snapshot.clone());
             }
         }
