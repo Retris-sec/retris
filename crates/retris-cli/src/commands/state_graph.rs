@@ -156,7 +156,9 @@ pub fn run_report_state_graph(args: &StateGraphArgs) -> Result<String> {
         });
     }
 
-    let source = args.source.as_ref().expect("source checked above");
+    let Some(source) = args.source.as_ref() else {
+        return Err(Error::internal("missing advisory source"));
+    };
     let bundle_bytes = match source {
         AdvisorySource::File(path) => read_bounded_file(path, MAX_ADVISORY_BUNDLE_BYTES)?,
         AdvisorySource::CacheDir(dir) => {

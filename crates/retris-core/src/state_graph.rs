@@ -51,7 +51,7 @@ impl NodeKind {
 
 /// Edge kind. Declaration order is the deterministic sort order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum EdgeKind {
     ProcessOwnsSocket,
     ProcessRunsPackage,
@@ -699,6 +699,8 @@ mod tests {
 
         let json = render_state_graph_json(&graph).expect("json renders");
         assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"kind\": \"process_owns_socket\""));
+        assert!(json.contains("\"kind\": \"socket_exposed_to_finding\""));
         let text = render_state_graph_text(&graph);
         assert!(text.contains("finding:finding:") || text.contains("finding:"));
         assert!(text.contains("socket_exposed_to_finding"));
