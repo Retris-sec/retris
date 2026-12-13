@@ -40,6 +40,7 @@ pub mod remediation;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub mod ssh_journal_fixtures;
+pub mod state_graph;
 pub mod vuln;
 
 pub use detection::{
