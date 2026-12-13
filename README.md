@@ -29,7 +29,7 @@ Open-source Linux-first security agent and local security engine for Retris.
 - `crates/retris-cli` — CLI binary. Supports `--version` (`-V`),
   `--help` (`-h`), `detect-ssh-brute-force --log <path>` (TASK-005),
   `report-host-exposure` (TASK-007), `report-host-exposure-summary [--top N]` (TASK-008),
-  and `report-vulnerabilities --advisories <path> [--allow-stale] [--format text|json]` (TASK-017).
+  and `report-vulnerabilities (--advisories <path>|--cache-dir <dir>) [--correlate-exposure] [--enrichment <path>] [--allow-stale] [--format text|json]` (TASK-017, TASK-019).
 
 ## Offline Vulnerability Report (TASK-017)
 
@@ -308,7 +308,7 @@ oldest surviving entry, so the daemon detects the gap with an explicit cursor
 resolvability read instead. The probe skips itself where the journal is unreadable, so
 the Ubuntu CI job stays green.
 
-## Opt-in advisory feed sync & offline vulnerability report (TASK-017, TASK-018)
+## Opt-in advisory feed sync & offline vulnerability report (TASK-017, TASK-018, TASK-019)
 
 ```sh
 # 1. Opt-in download & SHA-256 verification into Class A (0700/0600) user cache:
@@ -316,8 +316,13 @@ cargo run -p retris-cli -- sync-advisories \
   --source-url https://example.org/fedora44-advisories.json \
   --sha256 <64-hex>
 
-# 2. Offline vulnerability report from verified cache (or --advisories <path>):
-cargo run -p retris-cli -- report-vulnerabilities --cache-dir ~/.cache/retris/advisories
+# 2. Offline vulnerability report from verified cache (or --advisories <path>),
+#    optionally correlating listening/bound sockets and local KEV/EPSS metadata:
+cargo run -p retris-cli -- report-vulnerabilities \
+  --cache-dir ~/.cache/retris/advisories \
+  --correlate-exposure \
+  --enrichment /path/to/kev-epss.json \
+  --format json
 ```
 
 `sync-advisories` executes `/usr/bin/curl` with strict HTTPS-only,
@@ -326,7 +331,18 @@ against SSRF/query-string leaks, verifies the pinned SHA-256 digest and
 `schema_version: 1` bundle before atomic promotion, and preserves a
 last-known-good (`bundle.lkg.data`) backup. `report-vulnerabilities`
 remains 100% offline and fails closed on cache tampering, broad
-permissions, symlinks, or stale feeds (`> 30 days` without `--allow-stale`).
+permissions, symlinks, malformed/oversized enrichment (`> 16 MiB` or
+invalid EPSS), or stale feeds (`> 30 days` without `--allow-stale`).
+
+When `--correlate-exposure` is passed, `retris-cli` correlates listening
+TCP and bound UDP sockets against vulnerable packages strictly via exact
+`/proc/<pid>/exe` + fixed-argv `/usr/bin/rpm -qf` ownership (never
+guessing from `comm` alone, flagging `" (deleted)"` executables with
+`exe_deleted: true`). Unprivileged runs (`uid != 0`) degrade honestly to
+`exposure_correlation_status: partial_unprivileged` with
+`unmapped_socket_owners` when `/proc/<pid>/exe` returns `EACCES`, and
+correlated sockets always report `local_binding_only: true` (reflecting
+local interface binding only, never external Internet reachability).
 
 ## Building
 
