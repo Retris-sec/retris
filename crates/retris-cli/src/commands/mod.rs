@@ -3,4 +3,5 @@
 pub mod cloud;
 pub mod hardening;
 pub mod remediation;
+pub mod state_graph;
 pub mod vuln;

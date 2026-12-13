@@ -22,7 +22,7 @@ use retris_core::vuln::{
 use retris_core::{Error, Result};
 
 const PROD_OS_RELEASE_PATH: &str = "/etc/os-release";
-const MAX_OS_RELEASE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_OS_RELEASE_BYTES: usize = 64 * 1024;
 const MAX_ADVISORY_SIZE_ARG: &str = "16777216";
 
 /// Output format for vulnerability commands.
@@ -490,8 +490,8 @@ impl FeedTransport for CurlTransport {
     }
 }
 
-struct FedoraRpmInventory {
-    rpm_bin: String,
+pub(crate) struct FedoraRpmInventory {
+    pub(crate) rpm_bin: String,
 }
 
 impl PackageInventory for FedoraRpmInventory {
@@ -559,7 +559,7 @@ fn resolve_cache_dir(explicit: Option<&str>) -> Result<PathBuf> {
     ))
 }
 
-fn read_bounded_file(path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded_file(path: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let file = File::open(path).map_err(|_| Error::internal("failed to open input file"))?;
     let mut buf = Vec::new();
     let mut limited = file.take((max_bytes + 1) as u64);
@@ -572,14 +572,14 @@ fn read_bounded_file(path: &str, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn current_unix_secs() -> Result<i64> {
+pub(crate) fn current_unix_secs() -> Result<i64> {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| Error::internal("system clock precedes unix epoch"))?;
     i64::try_from(dur.as_secs()).map_err(|_| Error::internal("system clock timestamp overflow"))
 }
 
-fn resolve_rpm_bin() -> String {
+pub(crate) fn resolve_rpm_bin() -> String {
     #[cfg(debug_assertions)]
     if let Ok(val) = std::env::var("RETRIS_TEST_RPM_BIN") {
         if !val.is_empty() {
@@ -589,7 +589,7 @@ fn resolve_rpm_bin() -> String {
     PROD_RPM_PATH.to_string()
 }
 
-fn resolve_rpm_qf_bin() -> String {
+pub(crate) fn resolve_rpm_qf_bin() -> String {
     #[cfg(debug_assertions)]
     if let Ok(val) = std::env::var("RETRIS_TEST_RPM_QF_BIN") {
         if !val.is_empty() {
@@ -599,12 +599,12 @@ fn resolve_rpm_qf_bin() -> String {
     PROD_RPM_PATH.to_string()
 }
 
-trait ExecutablePackageMapper {
+pub(crate) trait ExecutablePackageMapper {
     fn map_executable(&self, path: &str) -> Result<Vec<InstalledPackage>>;
 }
 
-struct RpmQfMapper {
-    rpm_bin: String,
+pub(crate) struct RpmQfMapper {
+    pub(crate) rpm_bin: String,
 }
 
 impl ExecutablePackageMapper for RpmQfMapper {
@@ -651,7 +651,7 @@ impl ExecutablePackageMapper for RpmQfMapper {
     }
 }
 
-fn read_pid_exe(proc_root: &Path, pid: u32) -> Option<(String, bool)> {
+pub(crate) fn read_pid_exe(proc_root: &Path, pid: u32) -> Option<(String, bool)> {
     let target = std::fs::read_link(proc_root.join(pid.to_string()).join("exe")).ok()?;
     let raw = target.to_str()?;
     let (cleaned, deleted) = match raw.strip_suffix(" (deleted)") {
@@ -664,7 +664,7 @@ fn read_pid_exe(proc_root: &Path, pid: u32) -> Option<(String, bool)> {
     Some((cleaned.to_owned(), deleted))
 }
 
-fn resolve_os_release_path() -> String {
+pub(crate) fn resolve_os_release_path() -> String {
     #[cfg(debug_assertions)]
     if let Ok(val) = std::env::var("RETRIS_TEST_OS_RELEASE") {
         if !val.is_empty() {
