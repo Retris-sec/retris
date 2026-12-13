@@ -82,6 +82,23 @@ pub struct DaemonConfig {
     /// bounded `5..=120`, default `30`).
     #[serde(default = "default_remediation_verify_window")]
     pub remediation_verify_window_secs: u64,
+    /// Administrator opt-in for TASK-020 `PackagePatch` remediation.
+    /// Default false, independent of `remediation_enabled`.
+    #[serde(default)]
+    pub patch_remediation_enabled: bool,
+    /// Class A patch state store path (TASK-020). Required when
+    /// `patch_remediation_enabled` is true.
+    #[serde(default)]
+    pub patch_state_path: Option<String>,
+    /// `retris-patch-helper` path (default `/usr/libexec/retris-patch-helper`).
+    #[serde(default)]
+    pub patch_helper_path: Option<String>,
+    /// `rpm` path for unprivileged read-only queries (default `/usr/bin/rpm`).
+    #[serde(default)]
+    pub patch_rpm_path: Option<String>,
+    /// `df` path for the free-space precheck (default `/usr/bin/df`).
+    #[serde(default)]
+    pub patch_df_path: Option<String>,
 }
 
 fn default_scan_interval() -> u64 {
@@ -108,6 +125,9 @@ impl DaemonConfig {
         }
         if self.remediation_enabled && self.remediation_state_path.is_none() {
             return Err(Error::usage("remediation state path required"));
+        }
+        if self.patch_remediation_enabled && self.patch_state_path.is_none() {
+            return Err(Error::usage("patch state path required"));
         }
         if !(5..=120).contains(&self.remediation_verify_window_secs) {
             return Err(Error::usage("remediation verify window out of range"));
@@ -1318,6 +1338,11 @@ mod tests {
             remediation_enabled: false,
             remediation_state_path: None,
             remediation_verify_window_secs: 30,
+            patch_remediation_enabled: false,
+            patch_state_path: None,
+            patch_helper_path: None,
+            patch_rpm_path: None,
+            patch_df_path: None,
         };
         assert!(config.validate().is_ok());
     }
@@ -1337,6 +1362,11 @@ mod tests {
             remediation_enabled: false,
             remediation_state_path: None,
             remediation_verify_window_secs: 30,
+            patch_remediation_enabled: false,
+            patch_state_path: None,
+            patch_helper_path: None,
+            patch_rpm_path: None,
+            patch_df_path: None,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1357,6 +1387,11 @@ mod tests {
             remediation_enabled: false,
             remediation_state_path: None,
             remediation_verify_window_secs: 30,
+            patch_remediation_enabled: false,
+            patch_state_path: None,
+            patch_helper_path: None,
+            patch_rpm_path: None,
+            patch_df_path: None,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);

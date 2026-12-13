@@ -1,0 +1,9 @@
+[package]
+name = "retris-patch-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Retris single-shot privileged dnf5 helper (TASK-020)"
+
+[dependencies]
+retris-core = { path = "../retris-core" }

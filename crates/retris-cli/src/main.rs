@@ -62,7 +62,7 @@ const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force 
      <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket \
      <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason \
      <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> \
-     [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...|\
+     [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback|propose-patch> --socket <path> ...|\
      report-vulnerabilities (--advisories <path>|--cache-dir <dir>) [--correlate-exposure] [--enrichment <path>] [--allow-stale] [--format text|json]|\
      sync-advisories --source-url <https://...> (--sha256 <hex>|--sha256-file <path>) [--cache-dir <dir>] [--timeout-secs <n>] [--allow-stale] [--format text|json]]";
 

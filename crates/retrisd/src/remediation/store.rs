@@ -112,50 +112,63 @@ impl RemediationStore {
 
     /// Atomically persists the store (`temp + fsync + rename + dir fsync`).
     pub fn save(&self, data: &StoreData) -> std::io::Result<()> {
-        let dir = match self.path.parent() {
-            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        fs::create_dir_all(&dir)?;
-        restrict_dir(&dir);
-
-        let file_name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
-        let tmp = dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
-        let serialized = serialize_store(data);
-
-        let res = (|| -> std::io::Result<()> {
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(STORE_FILE_MODE);
-            }
-            let mut file = opts.open(&tmp)?;
-            file.write_all(serialized.as_bytes())?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &self.path)?;
-            if let Ok(d) = fs::File::open(&dir) {
-                let _ = d.sync_all();
-            }
-            Ok(())
-        })();
-
-        if res.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        res
+        atomic_write(&self.path, &serialize_store(data))
     }
 
     fn quarantine(&self, now_secs: u64) {
         let mut q = self.path.as_os_str().to_os_string();
         q.push(format!(".corrupt.{now_secs}"));
         let _ = fs::rename(&self.path, PathBuf::from(q));
+    }
+}
+
+/// Class A atomic write: `temp(0600) + fsync + rename + dir fsync`, parent `0700`.
+pub(super) fn atomic_write(path: &Path, serialized: &str) -> std::io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    fs::create_dir_all(&dir)?;
+    restrict_dir(&dir);
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
+    let tmp = dir.join(format!(".{file_name}.tmp.{}", std::process::id()));
+
+    let res = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(STORE_FILE_MODE);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(serialized.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        if let Ok(d) = fs::File::open(&dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Mode check shared by Class A stores: any group/other bit is untrusted.
+#[cfg(unix)]
+pub(super) fn mode_too_permissive(path: &Path) -> Option<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    match fs::metadata(path) {
+        Ok(m) => Some(m.permissions().mode() & 0o077 != 0),
+        Err(_) => None,
     }
 }
 
@@ -175,7 +188,7 @@ fn restrict_dir(dir: &Path) {
     let _ = dir;
 }
 
-fn escape_field(s: &str) -> String {
+pub(super) fn escape_field(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -189,7 +202,7 @@ fn escape_field(s: &str) -> String {
     out
 }
 
-fn unescape_field(s: &str) -> Option<String> {
+pub(super) fn unescape_field(s: &str) -> Option<String> {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars();
     while let Some(c) = chars.next() {

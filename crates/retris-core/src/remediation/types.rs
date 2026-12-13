@@ -39,6 +39,8 @@ pub enum RemediationState {
     Verified = 4,
     RolledBack = 5,
     Failed = 6,
+    /// `dnf5 history undo` failed; manual recovery required (TASK-020, SR-RECOVERY-1).
+    RollbackFailed = 7,
 }
 
 impl RemediationState {
@@ -51,6 +53,7 @@ impl RemediationState {
             4 => Some(Self::Verified),
             5 => Some(Self::RolledBack),
             6 => Some(Self::Failed),
+            7 => Some(Self::RollbackFailed),
             _ => None,
         }
     }
@@ -64,6 +67,7 @@ impl RemediationState {
             Self::Verified => "verified",
             Self::RolledBack => "rolled_back",
             Self::Failed => "failed",
+            Self::RollbackFailed => "rollback_failed",
         }
     }
 
@@ -76,6 +80,7 @@ impl RemediationState {
             "verified" => Some(Self::Verified),
             "rolled_back" => Some(Self::RolledBack),
             "failed" => Some(Self::Failed),
+            "rollback_failed" => Some(Self::RollbackFailed),
             _ => None,
         }
     }
@@ -83,7 +88,11 @@ impl RemediationState {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Rejected | Self::Verified | Self::RolledBack | Self::Failed
+            Self::Rejected
+                | Self::Verified
+                | Self::RolledBack
+                | Self::Failed
+                | Self::RollbackFailed
         )
     }
 }

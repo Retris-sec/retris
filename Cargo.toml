@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/retris-core", "crates/retrisd", "crates/retris-cli"]
+members = ["crates/retris-core", "crates/retrisd", "crates/retris-cli", "crates/retris-patch-helper"]
 resolver = "2"
 
 [workspace.package]
