@@ -53,6 +53,7 @@ use retris_core::{
 
 mod commands;
 use commands::cloud::{parse_cloud_args, run_cloud, CloudArgs};
+use commands::hardening::{parse_hardening_args, run_report_hardening, HardeningArgs};
 use commands::remediation::{parse_remediation_args, run_remediation, RemediationArgs};
 use commands::vuln::{
     parse_sync_args, parse_vuln_args, run_report_vulnerabilities, run_sync_advisories,
@@ -66,6 +67,7 @@ const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force 
      [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback|propose-patch> --socket <path> ...|\
      report-vulnerabilities (--advisories <path>|--cache-dir <dir>) [--correlate-exposure] [--enrichment <path>] [--allow-stale] [--format text|json]|\
      sync-advisories --source-url <https://...> (--sha256 <hex>|--sha256-file <path>) [--cache-dir <dir>] [--timeout-secs <n>] [--allow-stale] [--format text|json]|\
+     report-hardening [--unit <name>] [--top <n>] [--format text|json] [--systemd-analyze-path <abs-path>] [--timeout-secs <n>]|\
      cloud <enroll|rotate-key|status|push-once|disable> ...]";
 
 /// The commands this CLI understands. Binary-private: parsing is
@@ -82,6 +84,7 @@ enum Command {
     Remediation(RemediationArgs),
     ReportVulnerabilities(ReportVulnArgs),
     SyncAdvisories(SyncVulnArgs),
+    ReportHardening(HardeningArgs),
     Cloud(CloudArgs),
 }
 
@@ -150,6 +153,10 @@ fn run(args: &[String]) -> std::result::Result<(), RunFailure> {
             let out = run_sync_advisories(&args)?;
             print!("{out}");
         }
+        Command::ReportHardening(args) => {
+            let out = run_report_hardening(&args)?;
+            print!("{out}");
+        }
         Command::Cloud(args) => {
             let out = run_cloud(&args)?;
             print!("{out}");
@@ -194,6 +201,9 @@ fn parse(args: &[String]) -> Result<Command> {
         }
         [cmd, rest @ ..] if cmd == "sync-advisories" => {
             Ok(Command::SyncAdvisories(parse_sync_args(rest)?))
+        }
+        [cmd, rest @ ..] if cmd == "report-hardening" => {
+            Ok(Command::ReportHardening(parse_hardening_args(rest)?))
         }
         [cmd, rest @ ..] if cmd == "cloud" => Ok(Command::Cloud(parse_cloud_args(rest)?)),
         _ => Err(Error::usage("invalid arguments")),
