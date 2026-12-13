@@ -53,14 +53,18 @@ use retris_core::{
 
 mod commands;
 use commands::remediation::{parse_remediation_args, run_remediation, RemediationArgs};
-use commands::vuln::{parse_vuln_args, run_report_vulnerabilities, ReportVulnArgs};
+use commands::vuln::{
+    parse_sync_args, parse_vuln_args, run_report_vulnerabilities, run_sync_advisories,
+    ReportVulnArgs, SyncVulnArgs,
+};
 
 const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log \
      <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket \
      <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason \
      <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> \
      [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...|\
-     report-vulnerabilities --advisories <path> [--allow-stale] [--format text|json]]";
+     report-vulnerabilities (--advisories <path>|--cache-dir <dir>) [--allow-stale] [--format text|json]|\
+     sync-advisories --source-url <https://...> (--sha256 <hex>|--sha256-file <path>) [--cache-dir <dir>] [--timeout-secs <n>] [--allow-stale] [--format text|json]]";
 
 /// The commands this CLI understands. Binary-private: parsing is
 /// an internal detail, not a public contract.
@@ -75,6 +79,7 @@ enum Command {
     Unblock(BlockArgs),
     Remediation(RemediationArgs),
     ReportVulnerabilities(ReportVulnArgs),
+    SyncAdvisories(SyncVulnArgs),
 }
 
 /// Operator firewall request arguments (TASK-011). Raw spellings
@@ -138,6 +143,10 @@ fn run(args: &[String]) -> std::result::Result<(), RunFailure> {
             let out = run_report_vulnerabilities(&args)?;
             print!("{out}");
         }
+        Command::SyncAdvisories(args) => {
+            let out = run_sync_advisories(&args)?;
+            print!("{out}");
+        }
     }
     Ok(())
 }
@@ -175,6 +184,9 @@ fn parse(args: &[String]) -> Result<Command> {
         }
         [cmd, rest @ ..] if cmd == "report-vulnerabilities" => {
             Ok(Command::ReportVulnerabilities(parse_vuln_args(rest)?))
+        }
+        [cmd, rest @ ..] if cmd == "sync-advisories" => {
+            Ok(Command::SyncAdvisories(parse_sync_args(rest)?))
         }
         _ => Err(Error::usage("invalid arguments")),
     }
