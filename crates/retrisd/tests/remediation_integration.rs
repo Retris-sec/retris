@@ -137,6 +137,12 @@ exit 0
             patch_helper_path: None,
             patch_rpm_path: None,
             patch_df_path: None,
+            cloud_sync_enabled: false,
+            cloud_sync_state_dir: None,
+            cloud_sync_interval_secs: 300,
+            cloud_sync_curl_path: None,
+            cloud_sync_timeout_secs: 15,
+            cloud_sync_allow_localhost: false,
         }
     }
 

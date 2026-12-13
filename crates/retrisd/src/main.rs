@@ -25,6 +25,7 @@ use retris_core::{
     BlockRequest, ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, FirewallContext,
     JsonlContext, JsonlEvent, PolicyEngine, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
 };
+use retrisd::cloud_sync::{CloudSyncHandle, CloudSyncSnapshot};
 use retrisd::remediation::{RemediationAuditSink, RemediationCoordinator};
 use retrisd::ssh_journal::{
     AuditSink, PollOutcome, SshJournalConfig, SshJournalMonitor, PROD_JOURNALCTL_PATH,
@@ -365,6 +366,7 @@ fn run_daemon_loop(
     let mut batch_buf: Vec<u8> = Vec::new();
     let mut line_buf: Vec<u8> = Vec::new();
     let interval = poll_interval(config);
+    let cloud_sync_handle = CloudSyncHandle::start(config, shutdown.clone());
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -380,6 +382,7 @@ fn run_daemon_loop(
             batch_buf.clear();
             let mut truncated = false;
             let mut remed_inputs: Vec<retris_core::DetectionInput> = Vec::new();
+            let mut policy_alerts: Vec<(String, String)> = Vec::new();
 
             match retris_core::scan_connections(&source_root(), &mut prev_udp_state) {
                 Ok(scan_result) => {
@@ -422,9 +425,18 @@ fn run_daemon_loop(
                                         &mut truncated,
                                     )?;
                                 }
-                                if remediation.is_some() && ev.event_type == "policy_match" {
-                                    if let Some(input) = extract_remed_input(&ev) {
-                                        remed_inputs.push(input);
+                                if ev.event_type == "policy_match" {
+                                    if cloud_sync_handle.is_some() && policy_alerts.len() < 64 {
+                                        if let (Some(rid), Some(sev)) =
+                                            (ev.rule_id.clone(), ev.severity.clone())
+                                        {
+                                            policy_alerts.push((rid, sev));
+                                        }
+                                    }
+                                    if remediation.is_some() {
+                                        if let Some(input) = extract_remed_input(&ev) {
+                                            remed_inputs.push(input);
+                                        }
                                     }
                                 }
                             }
@@ -439,6 +451,15 @@ fn run_daemon_loop(
                             &mut line_buf,
                             &mut truncated,
                         )?;
+                    }
+                    if let Some(ref handle) = cloud_sync_handle {
+                        let snapshot = build_cloud_sync_snapshot(
+                            &scan_result,
+                            remediation,
+                            &policy_alerts,
+                            &retris_core::iso8601_pub(now),
+                        );
+                        handle.try_update_snapshot(snapshot);
                     }
                 }
                 Err(e) => {
@@ -504,7 +525,69 @@ fn run_daemon_loop(
         }
     }
 
+    if let Some(handle) = cloud_sync_handle {
+        handle.stop();
+    }
     Ok(())
+}
+
+fn build_cloud_sync_snapshot(
+    scan: &ScanResult,
+    remediation: Option<&Arc<std::sync::Mutex<RemediationCoordinator>>>,
+    policy_alerts: &[(String, String)],
+    now_utc: &str,
+) -> CloudSyncSnapshot {
+    let mut listening_public_count = 0u64;
+    let mut listening_local_count = 0u64;
+    for conn in &scan.connections {
+        if conn.is_listen {
+            match conn.exposure_class {
+                retris_core::ExposureClass::Any | retris_core::ExposureClass::Public => {
+                    listening_public_count += 1
+                }
+                retris_core::ExposureClass::Loopback | retris_core::ExposureClass::Private => {
+                    listening_local_count += 1
+                }
+            }
+        }
+    }
+    let (active_blocks_count, pending_remediations_count) = remediation
+        .and_then(|lock| lock.try_lock().ok())
+        .map(|coord| {
+            let mut active = 0u64;
+            let mut pending = 0u64;
+            for rec in coord.records() {
+                match rec.state {
+                    retris_core::RemediationState::PendingApproval => pending += 1,
+                    retris_core::RemediationState::Executed
+                    | retris_core::RemediationState::Verified => active += 1,
+                    _ => {}
+                }
+            }
+            (active, pending)
+        })
+        .unwrap_or((0, 0));
+
+    let mut alerts = Vec::new();
+    for (rule_id, severity) in policy_alerts.iter().take(64) {
+        alerts.push(retris_core::cloud::AlertSummary {
+            rule_id: rule_id.clone(),
+            severity: severity.clone(),
+            event_type: "policy_match".to_string(),
+            count_in_window: 1,
+            first_seen_utc: now_utc.to_string(),
+            last_seen_utc: now_utc.to_string(),
+        });
+    }
+    CloudSyncSnapshot {
+        posture: retris_core::cloud::PostureSummary {
+            listening_public_count,
+            listening_local_count,
+            active_blocks_count,
+            pending_remediations_count,
+        },
+        alerts,
+    }
 }
 
 fn connection_delta_event(ts: &str, event_type: &str, c: &ConnectionEntry) -> JsonlEvent {

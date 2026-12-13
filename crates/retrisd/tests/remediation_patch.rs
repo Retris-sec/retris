@@ -125,6 +125,12 @@ exit 2"#,
             patch_helper_path: Some(self.dir.join("helper").display().to_string()),
             patch_rpm_path: Some(self.dir.join("rpm").display().to_string()),
             patch_df_path: Some(self.dir.join("df").display().to_string()),
+            cloud_sync_enabled: false,
+            cloud_sync_state_dir: None,
+            cloud_sync_interval_secs: 300,
+            cloud_sync_curl_path: None,
+            cloud_sync_timeout_secs: 15,
+            cloud_sync_allow_localhost: false,
         }
     }
 }

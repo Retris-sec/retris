@@ -28,6 +28,18 @@ pub const DEFAULT_SCAN_INTERVAL_SECS: u64 = 30;
 pub const MIN_SCAN_INTERVAL_SECS: u64 = 10;
 /// Maximum scan interval seconds.
 pub const MAX_SCAN_INTERVAL_SECS: u64 = 3600;
+/// Default cloud auto-sync interval seconds (TASK-026, D-021-05).
+pub const DEFAULT_CLOUD_SYNC_INTERVAL_SECS: u64 = 300;
+/// Minimum cloud auto-sync interval seconds.
+pub const MIN_CLOUD_SYNC_INTERVAL_SECS: u64 = 60;
+/// Maximum cloud auto-sync interval seconds.
+pub const MAX_CLOUD_SYNC_INTERVAL_SECS: u64 = 3600;
+/// Default cloud sync HTTP timeout seconds.
+pub const DEFAULT_CLOUD_SYNC_TIMEOUT_SECS: u64 = 15;
+/// Minimum cloud sync HTTP timeout seconds.
+pub const MIN_CLOUD_SYNC_TIMEOUT_SECS: u64 = 1;
+/// Maximum cloud sync HTTP timeout seconds.
+pub const MAX_CLOUD_SYNC_TIMEOUT_SECS: u64 = 60;
 
 /// Daemon configuration (parsed from YAML).
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -99,6 +111,24 @@ pub struct DaemonConfig {
     /// `df` path for the free-space precheck (default `/usr/bin/df`).
     #[serde(default)]
     pub patch_df_path: Option<String>,
+    /// Opt-in background cloud sync loop (TASK-026). Default false: zero egress.
+    #[serde(default)]
+    pub cloud_sync_enabled: bool,
+    /// Class A directory holding `cloud-sync.state` (TASK-026). Required when `cloud_sync_enabled` is true.
+    #[serde(default)]
+    pub cloud_sync_state_dir: Option<String>,
+    /// Cloud sync interval in seconds (60–3600, default 300).
+    #[serde(default = "default_cloud_sync_interval")]
+    pub cloud_sync_interval_secs: u64,
+    /// Absolute `curl` binary path (default `/usr/bin/curl`; PATH is never consulted).
+    #[serde(default)]
+    pub cloud_sync_curl_path: Option<String>,
+    /// Cloud sync HTTP timeout in seconds (1–60, default 15).
+    #[serde(default = "default_cloud_sync_timeout")]
+    pub cloud_sync_timeout_secs: u64,
+    /// Allow `http://localhost` / loopback endpoints for local testing only (default false).
+    #[serde(default)]
+    pub cloud_sync_allow_localhost: bool,
 }
 
 fn default_scan_interval() -> u64 {
@@ -107,6 +137,14 @@ fn default_scan_interval() -> u64 {
 
 fn default_remediation_verify_window() -> u64 {
     30
+}
+
+fn default_cloud_sync_interval() -> u64 {
+    DEFAULT_CLOUD_SYNC_INTERVAL_SECS
+}
+
+fn default_cloud_sync_timeout() -> u64 {
+    DEFAULT_CLOUD_SYNC_TIMEOUT_SECS
 }
 
 impl DaemonConfig {
@@ -131,6 +169,26 @@ impl DaemonConfig {
         }
         if !(5..=120).contains(&self.remediation_verify_window_secs) {
             return Err(Error::usage("remediation verify window out of range"));
+        }
+        if self.cloud_sync_enabled
+            && self
+                .cloud_sync_state_dir
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+        {
+            return Err(Error::usage("cloud sync state dir required"));
+        }
+        if !(MIN_CLOUD_SYNC_INTERVAL_SECS..=MAX_CLOUD_SYNC_INTERVAL_SECS)
+            .contains(&self.cloud_sync_interval_secs)
+        {
+            return Err(Error::usage("cloud sync interval out of range"));
+        }
+        if !(MIN_CLOUD_SYNC_TIMEOUT_SECS..=MAX_CLOUD_SYNC_TIMEOUT_SECS)
+            .contains(&self.cloud_sync_timeout_secs)
+        {
+            return Err(Error::usage("cloud sync timeout out of range"));
         }
         Ok(())
     }
@@ -1343,6 +1401,12 @@ mod tests {
             patch_helper_path: None,
             patch_rpm_path: None,
             patch_df_path: None,
+            cloud_sync_enabled: false,
+            cloud_sync_state_dir: None,
+            cloud_sync_interval_secs: DEFAULT_CLOUD_SYNC_INTERVAL_SECS,
+            cloud_sync_curl_path: None,
+            cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
+            cloud_sync_allow_localhost: false,
         };
         assert!(config.validate().is_ok());
     }
@@ -1367,6 +1431,12 @@ mod tests {
             patch_helper_path: None,
             patch_rpm_path: None,
             patch_df_path: None,
+            cloud_sync_enabled: false,
+            cloud_sync_state_dir: None,
+            cloud_sync_interval_secs: DEFAULT_CLOUD_SYNC_INTERVAL_SECS,
+            cloud_sync_curl_path: None,
+            cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
+            cloud_sync_allow_localhost: false,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1392,6 +1462,12 @@ mod tests {
             patch_helper_path: None,
             patch_rpm_path: None,
             patch_df_path: None,
+            cloud_sync_enabled: false,
+            cloud_sync_state_dir: None,
+            cloud_sync_interval_secs: DEFAULT_CLOUD_SYNC_INTERVAL_SECS,
+            cloud_sync_curl_path: None,
+            cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
+            cloud_sync_allow_localhost: false,
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1775,5 +1851,31 @@ mod tests {
         again.comm = Some("renamed".to_string());
         let d = tracker.observe(&[again], 1030);
         assert!(d.opened.is_empty() && d.closed.is_empty());
+    }
+
+    #[test]
+    fn daemon_config_cloud_sync_defaults_and_validation() {
+        let yaml = "rules_path: /etc/retris/rules.yaml\n";
+        let cfg: DaemonConfig = serde_yaml::from_str(yaml).expect("parse minimal yaml");
+        assert!(!cfg.cloud_sync_enabled);
+        assert_eq!(
+            cfg.cloud_sync_interval_secs,
+            DEFAULT_CLOUD_SYNC_INTERVAL_SECS
+        );
+        assert_eq!(cfg.cloud_sync_timeout_secs, DEFAULT_CLOUD_SYNC_TIMEOUT_SECS);
+        assert!(!cfg.cloud_sync_allow_localhost);
+        assert!(cfg.validate().is_ok());
+
+        let mut enabled_no_dir = cfg.clone();
+        enabled_no_dir.cloud_sync_enabled = true;
+        assert!(enabled_no_dir.validate().is_err());
+
+        let mut bad_interval = cfg.clone();
+        bad_interval.cloud_sync_interval_secs = 10;
+        assert!(bad_interval.validate().is_err());
+
+        let mut bad_timeout = cfg;
+        bad_timeout.cloud_sync_timeout_secs = 90;
+        assert!(bad_timeout.validate().is_err());
     }
 }
