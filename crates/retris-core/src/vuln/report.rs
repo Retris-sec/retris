@@ -1,12 +1,14 @@
 //! Vulnerability matching, staleness evaluation, deduplication, and rendering (TASK-017).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{Error, Result};
+use crate::exposure::{ExposureClass, SocketProtocol};
 use crate::vuln::advisory::{parse_rfc3339_utc, AdvisoryBundle, Severity};
+use crate::vuln::enrichment::EnrichmentRecord;
 use crate::vuln::evr::{compare_evr, Evr};
-use crate::vuln::inventory::InstalledPackage;
+use crate::vuln::inventory::{extract_source_rpm_name, InstalledPackage};
 use crate::vuln::{MAX_FUTURE_SKEW_SECS, STALE_FAIL_SECS, STALE_WARN_SECS};
 
 /// Matching confidence level.
@@ -69,15 +71,81 @@ pub struct VulnFindingDetail {
     pub confidence: Confidence,
 }
 
-/// Risk context (exposure correlation deferred to TASK-019).
+/// Exposure correlation status for the vulnerability report (TASK-019).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExposureCorrelationStatus {
+    Disabled,
+    Complete,
+    PartialUnprivileged,
+}
+
+impl ExposureCorrelationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExposureCorrelationStatus::Disabled => "disabled",
+            ExposureCorrelationStatus::Complete => "complete",
+            ExposureCorrelationStatus::PartialUnprivileged => "partial_unprivileged",
+        }
+    }
+}
+
+/// Confidence for executable-to-package correlation (no `comm`-only guessing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchConfidence {
+    ExactExecutableRpm,
+}
+
+impl MatchConfidence {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MatchConfidence::ExactExecutableRpm => "exact_executable_rpm",
+        }
+    }
+}
+
+/// Listening/bound socket context correlated to a vulnerable package (Pillar 1: local binding only).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExposedSocketContext {
+    pub protocol: String,
+    pub local_port: u16,
+    pub local_addr: String,
+    pub pid: u32,
+    pub exposure_class: String,
+    pub process_comm: String,
+    pub exe_deleted: bool,
+    pub match_confidence: MatchConfidenceKey,
+}
+
+/// Wrapper for deterministic ordering of `MatchConfidence`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MatchConfidenceKey(pub &'static str);
+
+/// Observed socket + owning PID executable path gathered by `retris-cli`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SocketExeObservation {
+    pub protocol: SocketProtocol,
+    pub local_addr: String,
+    pub local_port: u16,
+    pub exposure_class: ExposureClass,
+    pub pid: u32,
+    pub process_comm: String,
+    pub exe_path: Option<String>,
+    pub exe_deleted: bool,
+}
+
+/// Risk context attached to each vulnerability finding.
+#[derive(Debug, Clone, PartialEq)]
 pub struct VulnRiskContext {
     pub staleness_warning: bool,
     pub exposure_correlated: bool,
+    pub local_binding_only: bool,
+    pub exposed_sockets: Vec<ExposedSocketContext>,
+    pub kev: Option<bool>,
+    pub epss: Option<f64>,
 }
 
 /// One deduplicated vulnerability finding.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VulnReportEntry {
     pub asset: VulnAsset,
     pub evidence: VulnEvidence,
@@ -86,7 +154,7 @@ pub struct VulnReportEntry {
 }
 
 /// Full offline vulnerability report.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct VulnReport {
     pub distro: String,
     pub distro_version: String,
@@ -96,6 +164,8 @@ pub struct VulnReport {
     pub staleness_warning: bool,
     pub packages_scanned: usize,
     pub advisories_evaluated: usize,
+    pub exposure_correlation_status: ExposureCorrelationStatus,
+    pub unmapped_socket_owners: usize,
     pub findings: Vec<VulnReportEntry>,
 }
 
@@ -182,6 +252,10 @@ pub fn evaluate_vulnerabilities(
                         risk_context: VulnRiskContext {
                             staleness_warning,
                             exposure_correlated: false,
+                            local_binding_only: false,
+                            exposed_sockets: Vec::new(),
+                            kev: None,
+                            epss: None,
                         },
                     };
                     dedup
@@ -209,8 +283,105 @@ pub fn evaluate_vulnerabilities(
         staleness_warning,
         packages_scanned: packages.len(),
         advisories_evaluated: bundle.advisories.len(),
+        exposure_correlation_status: ExposureCorrelationStatus::Disabled,
+        unmapped_socket_owners: 0,
         findings: dedup.into_values().collect(),
     })
+}
+
+/// Correlates listening/bound socket observations with vulnerable packages using
+/// exact executable-to-RPM ownership (never `comm`-only guessing).
+pub fn correlate_exposure(
+    report: &mut VulnReport,
+    observations: &[SocketExeObservation],
+    exe_to_packages: &BTreeMap<String, Vec<InstalledPackage>>,
+    unknown_socket_count: usize,
+) {
+    let mut unmapped_owners = unknown_socket_count;
+    let mut unmapped_pids: BTreeSet<u32> = BTreeSet::new();
+    let mut mapped_observations: Vec<(&SocketExeObservation, &[InstalledPackage])> = Vec::new();
+
+    for obs in observations {
+        match obs.exe_path.as_deref() {
+            Some(path) => match exe_to_packages.get(path) {
+                Some(pkgs) if !pkgs.is_empty() => mapped_observations.push((obs, pkgs.as_slice())),
+                _ => {
+                    if unmapped_pids.insert(obs.pid) {
+                        unmapped_owners += 1;
+                    }
+                }
+            },
+            None => {
+                if unmapped_pids.insert(obs.pid) {
+                    unmapped_owners += 1;
+                }
+            }
+        }
+    }
+
+    for entry in &mut report.findings {
+        let finding_srpm = extract_source_rpm_name(&entry.asset.source_rpm);
+        let mut matched: BTreeSet<ExposedSocketContext> = BTreeSet::new();
+
+        for (obs, pkgs) in &mapped_observations {
+            let pkg_matches = pkgs.iter().any(|pkg| {
+                pkg.name == entry.asset.name
+                    || (finding_srpm.is_some() && pkg.source_rpm_name == finding_srpm)
+            });
+            if pkg_matches {
+                matched.insert(ExposedSocketContext {
+                    protocol: obs.protocol.as_str().to_owned(),
+                    local_port: obs.local_port,
+                    local_addr: obs.local_addr.clone(),
+                    pid: obs.pid,
+                    exposure_class: obs.exposure_class.as_str().to_owned(),
+                    process_comm: obs.process_comm.clone(),
+                    exe_deleted: obs.exe_deleted,
+                    match_confidence: MatchConfidenceKey(
+                        MatchConfidence::ExactExecutableRpm.as_str(),
+                    ),
+                });
+            }
+        }
+
+        entry.risk_context.local_binding_only = true;
+        entry.risk_context.exposed_sockets = matched.into_iter().collect();
+        entry.risk_context.exposure_correlated = !entry.risk_context.exposed_sockets.is_empty();
+    }
+
+    report.unmapped_socket_owners = unmapped_owners;
+    report.exposure_correlation_status = if unmapped_owners > 0 {
+        ExposureCorrelationStatus::PartialUnprivileged
+    } else {
+        ExposureCorrelationStatus::Complete
+    };
+}
+
+/// Attaches optional local KEV/EPSS enrichment metadata to matching findings.
+pub fn apply_enrichment(report: &mut VulnReport, enrichment: &BTreeMap<String, EnrichmentRecord>) {
+    for entry in &mut report.findings {
+        let mut matched_any = false;
+        let mut any_kev = false;
+        let mut max_epss: Option<f64> = None;
+
+        for cve in &entry.finding.cve_ids {
+            if let Some(rec) = enrichment.get(cve) {
+                matched_any = true;
+                any_kev |= rec.kev;
+                if let Some(score) = rec.epss {
+                    max_epss = Some(match max_epss {
+                        Some(prev) => prev.max(score),
+                        None => score,
+                    });
+                }
+            }
+        }
+
+        if matched_any {
+            entry.risk_context.kev = Some(any_kev);
+            entry.risk_context.epss = max_epss;
+        }
+    }
 }
 
 /// Strips control characters and escape sequences for safe terminal text rendering.
@@ -240,10 +411,12 @@ pub fn render_text(report: &VulnReport) -> String {
         report.staleness_warning,
     ));
     out.push_str(&format!(
-        "packages_scanned={} advisories_evaluated={} findings={}\n",
+        "packages_scanned={} advisories_evaluated={} findings={} exposure_correlation={} unmapped_socket_owners={}\n",
         report.packages_scanned,
         report.advisories_evaluated,
-        report.findings.len()
+        report.findings.len(),
+        report.exposure_correlation_status.as_str(),
+        report.unmapped_socket_owners,
     ));
     for f in &report.findings {
         let cves = f
@@ -253,15 +426,40 @@ pub fn render_text(report: &VulnReport) -> String {
             .map(|c| sanitise_text(c))
             .collect::<Vec<_>>()
             .join(",");
+        let kev_str = match f.risk_context.kev {
+            Some(v) => v.to_string(),
+            None => "none".to_owned(),
+        };
+        let epss_str = match f.risk_context.epss {
+            Some(v) => format!("{v:.4}"),
+            None => "none".to_owned(),
+        };
         out.push_str(&format!(
-            "- [{}] {} asset={} fixed_evr={} cves={} confidence={}\n",
+            "- [{}] {} asset={} fixed_evr={} cves={} confidence={} exposed_sockets={} local_binding_only={} kev={} epss={}\n",
             f.finding.severity.as_str(),
             sanitise_text(&f.evidence.advisory_id),
             sanitise_text(&f.asset.package_nevra),
             sanitise_text(&f.evidence.fixed_evr),
             cves,
             f.finding.confidence.as_str(),
+            f.risk_context.exposed_sockets.len(),
+            f.risk_context.local_binding_only,
+            kev_str,
+            epss_str,
         ));
+        for sock in &f.risk_context.exposed_sockets {
+            out.push_str(&format!(
+                "  socket={}/{}:{} class={} pid={} comm={} exe_deleted={} match={}\n",
+                sanitise_text(&sock.protocol),
+                sanitise_text(&sock.local_addr),
+                sock.local_port,
+                sanitise_text(&sock.exposure_class),
+                sock.pid,
+                sanitise_text(&sock.process_comm),
+                sock.exe_deleted,
+                sock.match_confidence.0,
+            ));
+        }
     }
     out
 }
@@ -274,9 +472,18 @@ pub fn render_json(report: &VulnReport) -> String {
     push_json_kv_str(&mut out, "source", &report.source, false);
     push_json_kv_str(&mut out, "feed_timestamp", &report.feed_timestamp, false);
     push_json_kv_str(&mut out, "status", report.status.as_str(), false);
+    push_json_kv_str(
+        &mut out,
+        "exposure_correlation_status",
+        report.exposure_correlation_status.as_str(),
+        false,
+    );
     out.push_str(&format!(
-        ",\"staleness_warning\":{},\"packages_scanned\":{},\"advisories_evaluated\":{},\"findings\":[",
-        report.staleness_warning, report.packages_scanned, report.advisories_evaluated
+        ",\"staleness_warning\":{},\"packages_scanned\":{},\"advisories_evaluated\":{},\"unmapped_socket_owners\":{},\"findings\":[",
+        report.staleness_warning,
+        report.packages_scanned,
+        report.advisories_evaluated,
+        report.unmapped_socket_owners,
     ));
     for (idx, f) in report.findings.iter().enumerate() {
         if idx > 0 {
@@ -308,9 +515,36 @@ pub fn render_json(report: &VulnReport) -> String {
         push_json_kv_str(&mut out, "severity", f.finding.severity.as_str(), false);
         push_json_kv_str(&mut out, "confidence", f.finding.confidence.as_str(), false);
         out.push_str(&format!(
-            "}},\"risk_context\":{{\"staleness_warning\":{},\"exposure_correlated\":{}}}}}",
-            f.risk_context.staleness_warning, f.risk_context.exposure_correlated
+            "}},\"risk_context\":{{\"staleness_warning\":{},\"exposure_correlated\":{},\"local_binding_only\":{},\"exposed_sockets\":[",
+            f.risk_context.staleness_warning,
+            f.risk_context.exposure_correlated,
+            f.risk_context.local_binding_only,
         ));
+        for (si, sock) in f.risk_context.exposed_sockets.iter().enumerate() {
+            if si > 0 {
+                out.push(',');
+            }
+            out.push('{');
+            push_json_kv_str(&mut out, "protocol", &sock.protocol, true);
+            push_json_kv_str(&mut out, "local_addr", &sock.local_addr, false);
+            out.push_str(&format!(",\"local_port\":{}", sock.local_port));
+            push_json_kv_str(&mut out, "exposure_class", &sock.exposure_class, false);
+            out.push_str(&format!(",\"pid\":{}", sock.pid));
+            push_json_kv_str(&mut out, "process_comm", &sock.process_comm, false);
+            out.push_str(&format!(",\"exe_deleted\":{}", sock.exe_deleted));
+            push_json_kv_str(&mut out, "match_confidence", sock.match_confidence.0, false);
+            out.push('}');
+        }
+        let kev_json = match f.risk_context.kev {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "null",
+        };
+        let epss_json = match f.risk_context.epss {
+            Some(v) if v.is_finite() => format!("{v}"),
+            _ => "null".to_owned(),
+        };
+        out.push_str(&format!("],\"kev\":{kev_json},\"epss\":{epss_json}}}}}"));
     }
     out.push_str("]}\n");
     out
@@ -404,5 +638,84 @@ mod tests {
     #[test]
     fn sanitise_text_strips_escape_sequences() {
         assert_eq!(sanitise_text("abc\x1b[31mdef\n"), "abc?[31mdef?");
+    }
+
+    #[test]
+    fn correlates_exact_exe_and_handles_unprivileged_and_enrichment() {
+        let pkgs =
+            parse_rpm_qa_output("xz-libs\t1\t5.8.2\t2.fc44\tx86_64\txz-5.8.2-2.fc44.src.rpm\n")
+                .expect("pkgs");
+        let bundle = sample_bundle();
+        let now = parse_rfc3339_utc("2026-12-13T12:00:00Z").expect("now");
+        let mut rep = evaluate_vulnerabilities(&pkgs, &bundle, now, false).expect("report");
+        assert_eq!(
+            rep.exposure_correlation_status,
+            ExposureCorrelationStatus::Disabled
+        );
+
+        let observations = vec![
+            SocketExeObservation {
+                protocol: SocketProtocol::Tcp,
+                local_addr: "0.0.0.0".to_owned(),
+                local_port: 8080,
+                exposure_class: ExposureClass::Any,
+                pid: 100,
+                process_comm: "xz-daemon".to_owned(),
+                exe_path: Some("/usr/bin/xz-daemon".to_owned()),
+                exe_deleted: true,
+            },
+            // EACCES unreadable exe on PID 200 -> must NOT guess from comm "xz-libs".
+            SocketExeObservation {
+                protocol: SocketProtocol::Tcp,
+                local_addr: "127.0.0.1".to_owned(),
+                local_port: 9000,
+                exposure_class: ExposureClass::Loopback,
+                pid: 200,
+                process_comm: "xz-libs".to_owned(),
+                exe_path: None,
+                exe_deleted: false,
+            },
+        ];
+        let mut exe_map = BTreeMap::new();
+        exe_map.insert("/usr/bin/xz-daemon".to_owned(), pkgs.clone());
+
+        correlate_exposure(&mut rep, &observations, &exe_map, 1);
+        assert_eq!(
+            rep.exposure_correlation_status,
+            ExposureCorrelationStatus::PartialUnprivileged
+        );
+        // 1 unknown socket + 1 unreadable exe PID (200)
+        assert_eq!(rep.unmapped_socket_owners, 2);
+        let f = &rep.findings[0];
+        assert!(f.risk_context.exposure_correlated);
+        assert!(f.risk_context.local_binding_only);
+        assert_eq!(f.risk_context.exposed_sockets.len(), 1);
+        assert!(f.risk_context.exposed_sockets[0].exe_deleted);
+        assert_eq!(f.risk_context.exposed_sockets[0].pid, 100);
+
+        let mut enrich = BTreeMap::new();
+        enrich.insert(
+            "CVE-2026-1234".to_owned(),
+            EnrichmentRecord {
+                cve_id: "CVE-2026-1234".to_owned(),
+                kev: true,
+                epss: Some(0.875),
+            },
+        );
+        apply_enrichment(&mut rep, &enrich);
+        assert_eq!(rep.findings[0].risk_context.kev, Some(true));
+        assert_eq!(rep.findings[0].risk_context.epss, Some(0.875));
+
+        let txt = render_text(&rep);
+        assert!(txt.contains("exposure_correlation=partial_unprivileged"));
+        assert!(txt.contains("local_binding_only=true"));
+        assert!(txt.contains("exe_deleted=true"));
+        assert!(txt.contains("kev=true epss=0.8750"));
+
+        let js = render_json(&rep);
+        assert!(js.contains("\"exposure_correlation_status\":\"partial_unprivileged\""));
+        assert!(js.contains("\"unmapped_socket_owners\":2"));
+        assert!(js.contains("\"local_binding_only\":true"));
+        assert!(js.contains("\"kev\":true,\"epss\":0.875"));
     }
 }

@@ -63,7 +63,7 @@ const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force 
      <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason \
      <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> \
      [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...|\
-     report-vulnerabilities (--advisories <path>|--cache-dir <dir>) [--allow-stale] [--format text|json]|\
+     report-vulnerabilities (--advisories <path>|--cache-dir <dir>) [--correlate-exposure] [--enrichment <path>] [--allow-stale] [--format text|json]|\
      sync-advisories --source-url <https://...> (--sha256 <hex>|--sha256-file <path>) [--cache-dir <dir>] [--timeout-secs <n>] [--allow-stale] [--format text|json]]";
 
 /// The commands this CLI understands. Binary-private: parsing is
@@ -453,7 +453,7 @@ fn decode(mut bytes: Vec<u8>) -> String {
 /// binary against fixture trees. An empty or non-UTF-8 value is
 /// treated as unset.
 #[cfg(debug_assertions)]
-fn source_root() -> PathBuf {
+pub(crate) fn source_root() -> PathBuf {
     match env::var("RETRIS_TEST_PROC_ROOT") {
         Ok(value) if !value.is_empty() => PathBuf::from(value),
         _ => PathBuf::from("/proc"),
@@ -462,7 +462,7 @@ fn source_root() -> PathBuf {
 
 // Release: the seam is compiled out; the root is always `/proc`.
 #[cfg(not(debug_assertions))]
-fn source_root() -> PathBuf {
+pub(crate) fn source_root() -> PathBuf {
     PathBuf::from("/proc")
 }
 
@@ -554,7 +554,7 @@ fn build_host_exposure_report(source_root: &Path) -> Result<String> {
 
 /// Streams the four socket tables and returns the kept entries
 /// (no owner scan, no line-count bookkeeping needed for summary).
-fn stream_socket_entries(source_root: &Path) -> Result<Vec<SocketEntry>> {
+pub(crate) fn stream_socket_entries(source_root: &Path) -> Result<Vec<SocketEntry>> {
     let mut entries: Vec<SocketEntry> = Vec::new();
     for (file, protocol) in [
         ("net/tcp", SocketProtocol::Tcp),
@@ -622,11 +622,11 @@ fn report_host_exposure_summary(top_flag: Option<&str>) -> std::result::Result<(
 }
 
 /// The resolved owners of the kept socket entries.
-struct OwnerResolution {
+pub(crate) struct OwnerResolution {
     /// Deduplicated owner pairs, in ascending `(inode, PID)` order.
-    pairs: Vec<OwnerPair>,
+    pub(crate) pairs: Vec<OwnerPair>,
     /// Kept inodes with no known owner.
-    unknown: Vec<u64>,
+    pub(crate) unknown: Vec<u64>,
 }
 
 /// Scans the process tree under `source_root` for the owners of
@@ -645,7 +645,7 @@ struct OwnerResolution {
 /// vectors never grow past the caps: the 10,001st valid PID and
 /// the 100,001st valid fd each return the limits error
 /// immediately, without further allocation.
-fn scan_owners(source_root: &Path, entries: &[SocketEntry]) -> Result<OwnerResolution> {
+pub(crate) fn scan_owners(source_root: &Path, entries: &[SocketEntry]) -> Result<OwnerResolution> {
     let kept: BTreeSet<u64> = entries.iter().map(|entry| entry.inode).collect();
     let mut pairs: BTreeSet<(u64, u32)> = BTreeSet::new();
     // PID -> sanitised comm, or `None` when the `comm` read

@@ -1,5 +1,6 @@
-//! Distro-aware vulnerability reporting and opt-in advisory sync subcommands (TASK-017, TASK-018).
+//! Distro-aware vulnerability reporting and opt-in advisory sync subcommands (TASK-017, TASK-018, TASK-019).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -7,13 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use retris_core::exposure::exposure_class;
 use retris_core::vuln::{
-    check_os_release_fedora, evaluate_vulnerabilities, load_verified_cached_bundle,
-    parse_advisory_bundle, parse_rpm_qa_output, parse_sha256_file_content, parse_sha256_hex,
-    render_json, render_sync_json, render_sync_text, render_text, validate_source_url,
-    verify_and_promote_bundle, InstalledPackage, PackageInventory, CURL_USER_AGENT,
-    DEFAULT_SYNC_TIMEOUT_SECS, MAX_ADVISORY_BUNDLE_BYTES, MAX_RPM_STDOUT_BYTES,
-    MAX_SHA256_FILE_BYTES, MAX_SYNC_TIMEOUT_SECS, PROD_CURL_PATH, PROD_RPM_PATH, RPM_QUERY_FORMAT,
+    apply_enrichment, check_os_release_fedora, correlate_exposure, evaluate_vulnerabilities,
+    load_verified_cached_bundle, parse_advisory_bundle, parse_enrichment_bundle,
+    parse_rpm_qa_output, parse_sha256_file_content, parse_sha256_hex, render_json,
+    render_sync_json, render_sync_text, render_text, validate_source_url,
+    verify_and_promote_bundle, InstalledPackage, PackageInventory, SocketExeObservation,
+    CURL_USER_AGENT, DEFAULT_SYNC_TIMEOUT_SECS, MAX_ADVISORY_BUNDLE_BYTES, MAX_ENRICHMENT_BYTES,
+    MAX_EXE_PATHS, MAX_RPM_QF_STDOUT_BYTES, MAX_RPM_STDOUT_BYTES, MAX_SHA256_FILE_BYTES,
+    MAX_SYNC_TIMEOUT_SECS, PROD_CURL_PATH, PROD_RPM_PATH, RPM_QUERY_FORMAT,
 };
 use retris_core::{Error, Result};
 
@@ -39,6 +43,8 @@ pub enum AdvisorySource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportVulnArgs {
     pub source: AdvisorySource,
+    pub correlate_exposure: bool,
+    pub enrichment_path: Option<String>,
     pub allow_stale: bool,
     pub format: ReportFormat,
 }
@@ -65,6 +71,8 @@ pub struct SyncVulnArgs {
 pub fn parse_vuln_args(args: &[String]) -> Result<ReportVulnArgs> {
     let mut advisories_path: Option<String> = None;
     let mut cache_dir: Option<String> = None;
+    let mut correlate_exposure = false;
+    let mut enrichment_path: Option<String> = None;
     let mut allow_stale = false;
     let mut format = ReportFormat::Text;
 
@@ -92,6 +100,23 @@ pub fn parse_vuln_args(args: &[String]) -> Result<ReportVulnArgs> {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| Error::usage("--cache-dir requires a directory"))?;
                 cache_dir = Some(val.clone());
+            }
+            "--correlate-exposure" => {
+                if correlate_exposure {
+                    return Err(Error::usage("duplicate --correlate-exposure flag"));
+                }
+                correlate_exposure = true;
+            }
+            "--enrichment" => {
+                if enrichment_path.is_some() {
+                    return Err(Error::usage("duplicate --enrichment flag"));
+                }
+                i += 1;
+                let val = args
+                    .get(i)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::usage("--enrichment requires a path"))?;
+                enrichment_path = Some(val.clone());
             }
             "--allow-stale" => {
                 if allow_stale {
@@ -128,6 +153,8 @@ pub fn parse_vuln_args(args: &[String]) -> Result<ReportVulnArgs> {
 
     Ok(ReportVulnArgs {
         source,
+        correlate_exposure,
+        enrichment_path,
         allow_stale,
         format,
     })
@@ -280,7 +307,79 @@ pub fn run_report_vulnerabilities(args: &ReportVulnArgs) -> Result<String> {
     let packages = inventory.collect()?;
 
     let now_secs = current_unix_secs()?;
-    let report = evaluate_vulnerabilities(&packages, &bundle, now_secs, args.allow_stale)?;
+    let mut report = evaluate_vulnerabilities(&packages, &bundle, now_secs, args.allow_stale)?;
+
+    if args.correlate_exposure {
+        let proc_root = crate::source_root();
+        let socket_entries = crate::stream_socket_entries(&proc_root)?;
+        let owner_res = crate::scan_owners(&proc_root, &socket_entries)?;
+
+        let mut inode_to_entry: BTreeMap<u64, &_> = BTreeMap::new();
+        for entry in &socket_entries {
+            inode_to_entry.entry(entry.inode).or_insert(entry);
+        }
+
+        let mut pid_exe_cache: BTreeMap<u32, Option<(String, bool)>> = BTreeMap::new();
+        let mut unique_paths: BTreeSet<String> = BTreeSet::new();
+        let mut observations: Vec<SocketExeObservation> = Vec::new();
+
+        for pair in &owner_res.pairs {
+            let Some(sock) = inode_to_entry.get(&pair.inode) else {
+                continue;
+            };
+            let exe_info = pid_exe_cache
+                .entry(pair.pid)
+                .or_insert_with(|| read_pid_exe(&proc_root, pair.pid))
+                .clone();
+
+            let (exe_path, exe_deleted) = match exe_info {
+                Some((path, deleted)) => {
+                    if unique_paths.len() < MAX_EXE_PATHS || unique_paths.contains(&path) {
+                        unique_paths.insert(path.clone());
+                        (Some(path), deleted)
+                    } else {
+                        (None, deleted)
+                    }
+                }
+                None => (None, false),
+            };
+
+            observations.push(SocketExeObservation {
+                protocol: sock.protocol,
+                local_addr: sock.local.to_string(),
+                local_port: sock.port,
+                exposure_class: exposure_class(&sock.local),
+                pid: pair.pid,
+                process_comm: pair.comm.clone(),
+                exe_path,
+                exe_deleted,
+            });
+        }
+
+        let mapper = RpmQfMapper {
+            rpm_bin: resolve_rpm_qf_bin(),
+        };
+        let mut exe_to_packages: BTreeMap<String, Vec<InstalledPackage>> = BTreeMap::new();
+        for path in unique_paths {
+            let mapped = mapper.map_executable(&path)?;
+            if !mapped.is_empty() {
+                exe_to_packages.insert(path, mapped);
+            }
+        }
+
+        correlate_exposure(
+            &mut report,
+            &observations,
+            &exe_to_packages,
+            owner_res.unknown.len(),
+        );
+    }
+
+    if let Some(ref enrich_path) = args.enrichment_path {
+        let bytes = read_bounded_file(enrich_path, MAX_ENRICHMENT_BYTES)?;
+        let enrichment = parse_enrichment_bundle(&bytes)?;
+        apply_enrichment(&mut report, &enrichment);
+    }
 
     Ok(match args.format {
         ReportFormat::Text => render_text(&report),
@@ -490,6 +589,81 @@ fn resolve_rpm_bin() -> String {
     PROD_RPM_PATH.to_string()
 }
 
+fn resolve_rpm_qf_bin() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(val) = std::env::var("RETRIS_TEST_RPM_QF_BIN") {
+        if !val.is_empty() {
+            return val;
+        }
+    }
+    PROD_RPM_PATH.to_string()
+}
+
+trait ExecutablePackageMapper {
+    fn map_executable(&self, path: &str) -> Result<Vec<InstalledPackage>>;
+}
+
+struct RpmQfMapper {
+    rpm_bin: String,
+}
+
+impl ExecutablePackageMapper for RpmQfMapper {
+    // Audited fixed-argv invocation of `/usr/bin/rpm -qf` (no shell interpolation, TASK-019).
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    fn map_executable(&self, path: &str) -> Result<Vec<InstalledPackage>> {
+        let bin = Path::new(&self.rpm_bin);
+        if !bin.is_absolute() {
+            return Err(Error::internal("rpm binary path must be absolute"));
+        }
+
+        let mut child = Command::new(bin)
+            .args(["-qf", "--qf", RPM_QUERY_FORMAT, "--", path])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| Error::internal("failed to execute rpm -qf query"))?;
+
+        let mut stdout_buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let mut limited = stdout.take((MAX_RPM_QF_STDOUT_BYTES + 1) as u64);
+            limited
+                .read_to_end(&mut stdout_buf)
+                .map_err(|_| Error::internal("failed to read rpm -qf output"))?;
+        }
+        if stdout_buf.len() > MAX_RPM_QF_STDOUT_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::internal("rpm -qf stdout exceeds 2 MiB cap"));
+        }
+
+        let status = child
+            .wait()
+            .map_err(|_| Error::internal("failed waiting for rpm -qf"))?;
+        if !status.success() {
+            // Unowned binary (e.g. /usr/local/bin) or deleted binary missing on disk.
+            return Ok(Vec::new());
+        }
+
+        let text = std::str::from_utf8(&stdout_buf)
+            .map_err(|_| Error::internal("rpm -qf stdout is not valid utf-8"))?;
+        parse_rpm_qa_output(text)
+    }
+}
+
+fn read_pid_exe(proc_root: &Path, pid: u32) -> Option<(String, bool)> {
+    let target = std::fs::read_link(proc_root.join(pid.to_string()).join("exe")).ok()?;
+    let raw = target.to_str()?;
+    let (cleaned, deleted) = match raw.strip_suffix(" (deleted)") {
+        Some(prefix) => (prefix, true),
+        None => (raw, false),
+    };
+    if !cleaned.starts_with('/') || cleaned.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some((cleaned.to_owned(), deleted))
+}
+
 fn resolve_os_release_path() -> String {
     #[cfg(debug_assertions)]
     if let Ok(val) = std::env::var("RETRIS_TEST_OS_RELEASE") {
@@ -532,14 +706,42 @@ mod tests {
         let ok = parse_vuln_args(&[
             "--advisories".into(),
             "bundle.json".into(),
+            "--correlate-exposure".into(),
+            "--enrichment".into(),
+            "enrich.json".into(),
             "--allow-stale".into(),
             "--format".into(),
             "json".into(),
         ])
         .expect("valid");
         assert_eq!(ok.source, AdvisorySource::File("bundle.json".into()));
+        assert!(ok.correlate_exposure);
+        assert_eq!(ok.enrichment_path.as_deref(), Some("enrich.json"));
         assert!(ok.allow_stale);
         assert_eq!(ok.format, ReportFormat::Json);
+
+        assert!(parse_vuln_args(&[
+            "--advisories".into(),
+            "a.json".into(),
+            "--correlate-exposure".into(),
+            "--correlate-exposure".into(),
+        ])
+        .is_err());
+        assert!(parse_vuln_args(&[
+            "--advisories".into(),
+            "a.json".into(),
+            "--enrichment".into(),
+            "e1.json".into(),
+            "--enrichment".into(),
+            "e2.json".into(),
+        ])
+        .is_err());
+        assert!(parse_vuln_args(&[
+            "--advisories".into(),
+            "a.json".into(),
+            "--enrichment".into(),
+        ])
+        .is_err());
 
         let cache = parse_vuln_args(&["--cache-dir".into(), "/tmp/cache".into()]).expect("cache");
         assert_eq!(cache.source, AdvisorySource::CacheDir("/tmp/cache".into()));
