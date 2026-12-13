@@ -132,6 +132,11 @@ exit 0
             remediation_enabled,
             remediation_state_path: Some(self.store_path.to_string_lossy().into_owned()),
             remediation_verify_window_secs: 10,
+            patch_remediation_enabled: false,
+            patch_state_path: None,
+            patch_helper_path: None,
+            patch_rpm_path: None,
+            patch_df_path: None,
         }
     }
 
@@ -192,6 +197,7 @@ fn remediation_approval_denies_when_disabled_and_approves_when_enabled() {
         0,
         &fx.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 1,
             op: RemediationOp::Approve {
                 remediation_id: id.get(),
@@ -210,6 +216,7 @@ fn remediation_approval_denies_when_disabled_and_approves_when_enabled() {
         1000,
         &fx.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 2,
             op: RemediationOp::Approve {
                 remediation_id: id.get(),
@@ -239,6 +246,7 @@ fn remediation_executor_dry_run_and_missing_cap_fail_closed() {
         0,
         &fx.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 10,
             op: RemediationOp::DryRun {
                 remediation_id: id.get(),
@@ -255,6 +263,7 @@ fn remediation_executor_dry_run_and_missing_cap_fail_closed() {
         0,
         &fx.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 11,
             op: RemediationOp::Approve {
                 remediation_id: id.get(),
@@ -284,6 +293,7 @@ fn remediation_executor_dry_run_and_missing_cap_fail_closed() {
         0,
         &fx_ok.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 12,
             op: RemediationOp::DryRun {
                 remediation_id: id2.get(),
@@ -315,6 +325,7 @@ fn remediation_verify_auto_rollbacks_on_sync_mismatch_and_verifies_async() {
         0,
         &fx_bad.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 20,
             op: RemediationOp::Approve {
                 remediation_id: id.get(),
@@ -348,6 +359,7 @@ fn remediation_verify_auto_rollbacks_on_sync_mismatch_and_verifies_async() {
         0,
         &fx_ok.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 21,
             op: RemediationOp::Approve {
                 remediation_id: id2.get(),
@@ -382,6 +394,7 @@ fn remediation_rollback_reverses_nft_and_corrupt_store_quarantines() {
                 0,
                 &fx.proc_root,
                 &RemediationRequest {
+                    kind: retris_core::ActionKind::TemporaryFirewallBlock,
                     request_id: 30,
                     op: RemediationOp::Approve {
                         remediation_id: id.get(),
@@ -403,6 +416,7 @@ fn remediation_rollback_reverses_nft_and_corrupt_store_quarantines() {
         0,
         &fx.proc_root,
         &RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: 31,
             op: RemediationOp::Rollback {
                 remediation_id: id.get(),
@@ -510,6 +524,7 @@ fn remediation_ipc_unix_socket_round_trip() {
     ] {
         let mut s = UnixStream::connect(&sock_path).expect("connect");
         let frame = retris_core::encode_remediation_request(&RemediationRequest {
+            kind: retris_core::ActionKind::TemporaryFirewallBlock,
             request_id: req_id,
             op,
         });

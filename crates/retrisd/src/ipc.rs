@@ -742,6 +742,28 @@ fn handle_connection(
                 ack,
             }));
         }
+        IpcRequest::ProposePatch(pp_req) => {
+            let resp = match remediation {
+                Some(coord_lock) => match coord_lock.lock() {
+                    Ok(mut coord) => {
+                        let now = retris_core::current_timestamp_pub();
+                        let mut sink = IpcRemedAudit(audit);
+                        coord.handle_propose_patch(cred.uid, &pp_req, now, &mut sink)
+                    }
+                    Err(_) => RemediationResponse {
+                        request_id: pp_req.request_id,
+                        ack: ACK_FAILED,
+                        items: Vec::new(),
+                    },
+                },
+                None => RemediationResponse {
+                    request_id: pp_req.request_id,
+                    ack: ACK_DENIED,
+                    items: Vec::new(),
+                },
+            };
+            let _ = stream.write_all(&encode_remediation_response(&resp));
+        }
         IpcRequest::Remediation(rem_req) => {
             let resp = match remediation {
                 Some(coord_lock) => match coord_lock.lock() {

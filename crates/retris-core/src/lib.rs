@@ -62,13 +62,14 @@ pub use firewall::{
 };
 pub use ipc::{
     ack_message, decode_any_request, decode_remediation_request, decode_remediation_response,
-    decode_request, decode_response, encode_remediation_request, encode_remediation_response,
-    encode_request, encode_response, validate_reason, FirewallOp, IpcError, IpcRequest, OpResponse,
-    RemediationOp, RemediationRequest, RemediationResponse, RemediationWireItem, Request,
-    ACK_DENIED, ACK_FAILED, ACK_INVALID, ACK_OK, HEADER_LEN, MAX_REASON_CHARS,
-    MAX_REMED_LIST_LIMIT, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, OP_BLOCK_APPLY, OP_BLOCK_REMOVE,
-    OP_REMED_APPROVE, OP_REMED_DRY_RUN, OP_REMED_LIST, OP_REMED_REJECT, OP_REMED_ROLLBACK,
-    OP_REMED_SHOW, PROTOCOL_MAGIC, PROTOCOL_VERSION,
+    decode_request, decode_response, encode_propose_patch_request, encode_remediation_request,
+    encode_remediation_response, encode_request, encode_response, validate_reason, ActionKind,
+    FirewallOp, IpcError, IpcRequest, OpResponse, ProposePatchRequest, RemediationOp,
+    RemediationRequest, RemediationResponse, RemediationWireItem, Request, ACK_DENIED, ACK_FAILED,
+    ACK_INVALID, ACK_OK, HEADER_LEN, MAX_REASON_CHARS, MAX_REMED_LIST_LIMIT, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, OP_BLOCK_APPLY, OP_BLOCK_REMOVE, OP_REMED_APPROVE, OP_REMED_DRY_RUN,
+    OP_REMED_LIST, OP_REMED_PROPOSE_PATCH, OP_REMED_REJECT, OP_REMED_ROLLBACK, OP_REMED_SHOW,
+    PROTOCOL_MAGIC, PROTOCOL_VERSION,
 };
 pub use monitor::{
     current_timestamp_pub, is_counting_rule, iso8601_pub, scan_connections, scan_owners,
@@ -78,9 +79,11 @@ pub use monitor::{
 };
 
 pub use remediation::{
-    enrich_detection, sanitise_summary, DetectionInput, RemediationAction, RemediationContext,
-    RemediationId, RemediationRecord, RemediationState, VerificationResult, MAX_BLAST_RADIUS_CHARS,
-    MAX_SUMMARY_CHARS,
+    enrich_detection, is_older_than_fixed, is_protected, parse_evr, sanitise_summary,
+    satisfies_fixed, validate_evr, validate_package_name, DetectionInput, PatchProposal,
+    PatchTarget, RemediationAction, RemediationContext, RemediationId, RemediationRecord,
+    RemediationState, VerificationResult, MAX_BLAST_RADIUS_CHARS, MAX_PATCH_PACKAGES,
+    MAX_RPM_IDENT_CHARS, MAX_SUMMARY_CHARS, MIN_FREE_BYTES, PROTECTED_PREFIXES,
 };
 
 /// The version of the Retris workspace.

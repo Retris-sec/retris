@@ -12,6 +12,7 @@ use std::net::Ipv4Addr;
 
 use crate::error::Error;
 use crate::firewall::BlockProtocol;
+use crate::remediation::patch::{PatchProposal, PatchTarget, MAX_PATCH_PACKAGES};
 
 /// Magic at the start of every frame header.
 pub const PROTOCOL_MAGIC: &[u8; 4] = b"NXRA";
@@ -44,6 +45,8 @@ pub const OP_REMED_DRY_RUN: u16 = 6;
 pub const OP_REMED_LIST: u16 = 7;
 /// Operation id: show one remediation record (TASK-015).
 pub const OP_REMED_SHOW: u16 = 8;
+/// Operation id: propose a `PackagePatch` remediation (TASK-020).
+pub const OP_REMED_PROPOSE_PATCH: u16 = 9;
 
 /// Response body codes. `ACK_OK` is the only success code; every
 /// other response is a refusal with a generic fixed message.
@@ -374,11 +377,48 @@ pub enum RemediationOp {
     },
 }
 
+/// Remediation action discriminator on `OP_REMED_*` `3..=8` (TASK-020, D-020-04).
+///
+/// Canonical encoding omits the byte for `TemporaryFirewallBlock` (v1
+/// compatible); `PackagePatch` appends one trailing byte `2`. Any other
+/// value is rejected fail-closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionKind {
+    TemporaryFirewallBlock,
+    PackagePatch,
+}
+
+impl ActionKind {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::TemporaryFirewallBlock => 1,
+            Self::PackagePatch => 2,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::TemporaryFirewallBlock),
+            2 => Some(Self::PackagePatch),
+            _ => None,
+        }
+    }
+}
+
 /// One validated remediation IPC request (TASK-015).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemediationRequest {
+    pub kind: ActionKind,
     pub request_id: u64,
     pub op: RemediationOp,
+}
+
+/// `OP_REMED_PROPOSE_PATCH = 9`: operator submits a validated patch target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposePatchRequest {
+    pub request_id: u64,
+    pub proposal: PatchProposal,
+    pub reason: String,
 }
 
 /// Unified NXRA v1 request enum (TASK-011 firewall ops + TASK-015 remediation ops).
@@ -386,6 +426,7 @@ pub struct RemediationRequest {
 pub enum IpcRequest {
     Firewall(Request),
     Remediation(RemediationRequest),
+    ProposePatch(ProposePatchRequest),
 }
 
 /// Summary row returned in `OP_REMED_LIST` / `OP_REMED_SHOW` responses.
@@ -485,6 +526,9 @@ pub fn encode_remediation_request(req: &RemediationRequest) -> Vec<u8> {
         }
     };
 
+    if req.kind == ActionKind::PackagePatch {
+        body.push(req.kind.as_u8());
+    }
     let total = (HEADER_LEN + body.len()) as u32;
     let mut out = Vec::with_capacity(4 + total as usize);
     put_u32(&mut out, total);
@@ -494,6 +538,39 @@ pub fn encode_remediation_request(req: &RemediationRequest) -> Vec<u8> {
     put_u64(&mut out, req.request_id);
     out.extend_from_slice(&body);
     out
+}
+
+/// Encodes one `OP_REMED_PROPOSE_PATCH = 9` request frame.
+pub fn encode_propose_patch_request(req: &ProposePatchRequest) -> Vec<u8> {
+    let mut body = Vec::new();
+    body.push(u8::from(req.proposal.exposure_correlated));
+    body.push(req.proposal.targets.len().min(MAX_PATCH_PACKAGES) as u8);
+    for t in req.proposal.targets.iter().take(MAX_PATCH_PACKAGES) {
+        put_str_u16(&mut body, &t.name);
+        put_str_u16(&mut body, &t.fixed_evr);
+    }
+    put_str_u16(&mut body, &req.reason);
+    let total = (HEADER_LEN + body.len()) as u32;
+    let mut out = Vec::with_capacity(4 + total as usize);
+    put_u32(&mut out, total);
+    out.extend_from_slice(PROTOCOL_MAGIC);
+    put_u16(&mut out, PROTOCOL_VERSION);
+    put_u16(&mut out, OP_REMED_PROPOSE_PATCH);
+    put_u64(&mut out, req.request_id);
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Reads the optional trailing [`ActionKind`] byte; absent means firewall.
+fn read_kind(r: &mut Reader<'_>) -> Result<ActionKind, IpcError> {
+    if r.remaining() == 0 {
+        return Ok(ActionKind::TemporaryFirewallBlock);
+    }
+    let kind = ActionKind::from_u8(r.u8()?).ok_or(IpcError::InvalidField)?;
+    if r.remaining() != 0 {
+        return Err(IpcError::TrailingBytes);
+    }
+    Ok(kind)
 }
 
 /// Decodes any NXRA v1 request frame (`1..=8`), preserving exact validation order.
@@ -562,9 +639,7 @@ pub fn decode_any_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
                 return Err(IpcError::InvalidField);
             }
             let reason = read_str_u16(&mut r, MAX_REASON_CHARS)?;
-            if r.remaining() != 0 {
-                return Err(IpcError::TrailingBytes);
-            }
+            let kind = read_kind(&mut r)?;
             let op = match op_id {
                 OP_REMED_APPROVE => RemediationOp::Approve {
                     remediation_id,
@@ -580,6 +655,7 @@ pub fn decode_any_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
                 },
             };
             Ok(IpcRequest::Remediation(RemediationRequest {
+                kind,
                 request_id,
                 op,
             }))
@@ -589,15 +665,14 @@ pub fn decode_any_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
             if remediation_id == 0 {
                 return Err(IpcError::InvalidField);
             }
-            if r.remaining() != 0 {
-                return Err(IpcError::TrailingBytes);
-            }
+            let kind = read_kind(&mut r)?;
             let op = if op_id == OP_REMED_DRY_RUN {
                 RemediationOp::DryRun { remediation_id }
             } else {
                 RemediationOp::Show { remediation_id }
             };
             Ok(IpcRequest::Remediation(RemediationRequest {
+                kind,
                 request_id,
                 op,
             }))
@@ -605,7 +680,7 @@ pub fn decode_any_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
         OP_REMED_LIST => {
             let state_filter = r.u8()?;
             // 0xFF = all states, 0..=6 = RemediationState
-            if state_filter != 0xFF && state_filter > 6 {
+            if state_filter != 0xFF && state_filter > 7 {
                 return Err(IpcError::InvalidField);
             }
             let limit = r.u16()?;
@@ -613,16 +688,44 @@ pub fn decode_any_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
                 return Err(IpcError::InvalidField);
             }
             let offset = r.u32()?;
-            if r.remaining() != 0 {
-                return Err(IpcError::TrailingBytes);
-            }
+            let kind = read_kind(&mut r)?;
             Ok(IpcRequest::Remediation(RemediationRequest {
+                kind,
                 request_id,
                 op: RemediationOp::List {
                     state_filter,
                     limit,
                     offset,
                 },
+            }))
+        }
+        OP_REMED_PROPOSE_PATCH => {
+            let exposure_correlated = match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(IpcError::InvalidField),
+            };
+            let count = usize::from(r.u8()?);
+            if count == 0 || count > MAX_PATCH_PACKAGES {
+                return Err(IpcError::InvalidField);
+            }
+            let mut targets = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = read_str_u16(&mut r, crate::remediation::patch::MAX_RPM_IDENT_CHARS)?;
+                let fixed_evr =
+                    read_str_u16(&mut r, crate::remediation::patch::MAX_RPM_IDENT_CHARS)?;
+                targets.push(PatchTarget { name, fixed_evr });
+            }
+            let reason = read_str_u16(&mut r, MAX_REASON_CHARS)?;
+            if r.remaining() != 0 {
+                return Err(IpcError::TrailingBytes);
+            }
+            let proposal = PatchProposal::new(targets, exposure_correlated)
+                .map_err(|_| IpcError::InvalidField)?;
+            Ok(IpcRequest::ProposePatch(ProposePatchRequest {
+                request_id,
+                proposal,
+                reason,
             }))
         }
         _ => Err(IpcError::UnknownOp),
@@ -633,7 +736,7 @@ pub fn decode_any_request(frame: &[u8]) -> Result<IpcRequest, IpcError> {
 pub fn decode_remediation_request(frame: &[u8]) -> Result<RemediationRequest, IpcError> {
     match decode_any_request(frame)? {
         IpcRequest::Remediation(r) => Ok(r),
-        IpcRequest::Firewall(_) => Err(IpcError::UnknownOp),
+        IpcRequest::Firewall(_) | IpcRequest::ProposePatch(_) => Err(IpcError::UnknownOp),
     }
 }
 
@@ -864,6 +967,7 @@ mod tests {
     fn remediation_requests_round_trip() {
         let cases = [
             RemediationRequest {
+                kind: ActionKind::TemporaryFirewallBlock,
                 request_id: 101,
                 op: RemediationOp::Approve {
                     remediation_id: 7,
@@ -871,6 +975,7 @@ mod tests {
                 },
             },
             RemediationRequest {
+                kind: ActionKind::TemporaryFirewallBlock,
                 request_id: 102,
                 op: RemediationOp::Reject {
                     remediation_id: 8,
@@ -878,6 +983,7 @@ mod tests {
                 },
             },
             RemediationRequest {
+                kind: ActionKind::TemporaryFirewallBlock,
                 request_id: 103,
                 op: RemediationOp::Rollback {
                     remediation_id: 9,
@@ -885,10 +991,12 @@ mod tests {
                 },
             },
             RemediationRequest {
+                kind: ActionKind::TemporaryFirewallBlock,
                 request_id: 104,
                 op: RemediationOp::DryRun { remediation_id: 10 },
             },
             RemediationRequest {
+                kind: ActionKind::TemporaryFirewallBlock,
                 request_id: 105,
                 op: RemediationOp::List {
                     state_filter: 0xFF,
@@ -897,6 +1005,7 @@ mod tests {
                 },
             },
             RemediationRequest {
+                kind: ActionKind::TemporaryFirewallBlock,
                 request_id: 106,
                 op: RemediationOp::Show { remediation_id: 11 },
             },
@@ -938,6 +1047,7 @@ mod tests {
         // SR-FUZZ-1 deterministic corpus covering truncated, oversized, bad-id,
         // bad-limit, bad-filter, control-char, and arbitrary byte payloads.
         let mut bad_limit = encode_remediation_request(&RemediationRequest {
+            kind: ActionKind::TemporaryFirewallBlock,
             request_id: 1,
             op: RemediationOp::List {
                 state_filter: 0xFF,
@@ -956,6 +1066,7 @@ mod tests {
         );
 
         let zero_id = encode_remediation_request(&RemediationRequest {
+            kind: ActionKind::TemporaryFirewallBlock,
             request_id: 2,
             op: RemediationOp::Approve {
                 remediation_id: 0,
@@ -968,6 +1079,7 @@ mod tests {
         );
 
         let bad_reason = encode_remediation_request(&RemediationRequest {
+            kind: ActionKind::TemporaryFirewallBlock,
             request_id: 3,
             op: RemediationOp::Rollback {
                 remediation_id: 1,
@@ -986,5 +1098,109 @@ mod tests {
             let _ = decode_any_request(&fuzz);
             let _ = decode_remediation_response(&fuzz);
         }
+    }
+
+    fn patch_req() -> ProposePatchRequest {
+        ProposePatchRequest {
+            request_id: 77,
+            proposal: PatchProposal::new(
+                vec![PatchTarget {
+                    name: "openssl".into(),
+                    fixed_evr: "1:3.2.1-2.fc44".into(),
+                }],
+                true,
+            )
+            .unwrap(),
+            reason: "cve fix".into(),
+        }
+    }
+
+    #[test]
+    fn propose_patch_roundtrip() {
+        let req = patch_req();
+        let frame = encode_propose_patch_request(&req);
+        assert_eq!(
+            decode_any_request(&frame),
+            Ok(IpcRequest::ProposePatch(req))
+        );
+    }
+
+    #[test]
+    fn propose_patch_rejects_malformed_fail_closed() {
+        let good = encode_propose_patch_request(&patch_req());
+        // trailing byte
+        let mut t = good.clone();
+        t.push(0);
+        let n = (t.len() - 4) as u32;
+        t[..4].copy_from_slice(&n.to_be_bytes());
+        assert_eq!(decode_any_request(&t), Err(IpcError::TrailingBytes));
+        // bad exposure flag
+        let mut b = good.clone();
+        b[4 + HEADER_LEN] = 2;
+        assert_eq!(decode_any_request(&b), Err(IpcError::InvalidField));
+        // zero and >10 count
+        for c in [0u8, 11] {
+            let mut b = good.clone();
+            b[4 + HEADER_LEN + 1] = c;
+            assert_eq!(decode_any_request(&b), Err(IpcError::InvalidField));
+        }
+        // denylisted / flag-injection names rejected at decode
+        for name in ["kernel-core", "-rf", "a;b"] {
+            let mut r = patch_req();
+            r.proposal.targets[0].name = name.into();
+            assert!(decode_any_request(&encode_propose_patch_request(&r)).is_err());
+        }
+        // truncated
+        assert!(decode_any_request(&good[..good.len() - 3]).is_err());
+    }
+
+    #[test]
+    fn action_kind_discriminator() {
+        let mk = |kind| RemediationRequest {
+            kind,
+            request_id: 5,
+            op: RemediationOp::Show { remediation_id: 9 },
+        };
+        // firewall: canonical v1 frame has no kind byte
+        let fw = encode_remediation_request(&mk(ActionKind::TemporaryFirewallBlock));
+        let pp = encode_remediation_request(&mk(ActionKind::PackagePatch));
+        assert_eq!(pp.len(), fw.len() + 1);
+        assert_eq!(
+            decode_remediation_request(&pp).unwrap().kind,
+            ActionKind::PackagePatch
+        );
+        assert_eq!(
+            decode_remediation_request(&fw).unwrap().kind,
+            ActionKind::TemporaryFirewallBlock
+        );
+        // unknown kind values rejected
+        for bad in [0u8, 3, 0xFF] {
+            let mut f = pp.clone();
+            *f.last_mut().unwrap() = bad;
+            assert_eq!(decode_remediation_request(&f), Err(IpcError::InvalidField));
+        }
+        // two trailing bytes rejected
+        let mut f = pp.clone();
+        f.push(2);
+        let n = (f.len() - 4) as u32;
+        f[..4].copy_from_slice(&n.to_be_bytes());
+        assert_eq!(decode_remediation_request(&f), Err(IpcError::TrailingBytes));
+    }
+
+    #[test]
+    fn propose_patch_corpus_never_panics() {
+        let good = encode_propose_patch_request(&patch_req());
+        for cut in 0..good.len() {
+            let _ = decode_any_request(&good[..cut]);
+        }
+        for i in 0..good.len() {
+            for v in [0u8, 1, 0x7F, 0xFF] {
+                let mut f = good.clone();
+                f[i] = v;
+                let _ = decode_any_request(&f);
+            }
+        }
+        let big = vec![0u8; MAX_REQUEST_BYTES + 1];
+        assert!(decode_any_request(&big).is_err());
     }
 }

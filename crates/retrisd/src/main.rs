@@ -69,7 +69,7 @@ fn run(args: &[String]) -> Result<()> {
     };
 
     let mut output = output;
-    let remediation = if config.remediation_enabled {
+    let remediation = if config.remediation_enabled || config.patch_remediation_enabled {
         let now = retris_core::current_timestamp_pub();
         let coord = RemediationCoordinator::open(config.clone(), now);
         if coord.was_corrupt_on_load() {
@@ -109,7 +109,7 @@ fn run(args: &[String]) -> Result<()> {
         &engine,
         &mut output,
         &mut ssh_monitor,
-        remediation.as_ref(),
+        remediation.as_ref().filter(|_| config.remediation_enabled),
     );
     flush_output(&mut output);
 

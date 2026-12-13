@@ -154,6 +154,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "retris-patch-helper"
+version = "0.1.0"
+dependencies = [
+ "retris-core",
+]
+
+[[package]]
 name = "retrisd"
 version = "0.1.0"
 dependencies = [

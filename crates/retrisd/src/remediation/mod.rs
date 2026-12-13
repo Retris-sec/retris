@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod executor;
+pub mod patch;
 pub mod rollback;
 pub mod store;
 pub mod verify;
@@ -40,6 +41,7 @@ pub struct RemediationCoordinator {
     store: RemediationStore,
     data: StoreData,
     corrupt_on_load: bool,
+    patch: patch::PatchCoordinator,
 }
 
 impl RemediationCoordinator {
@@ -56,12 +58,30 @@ impl RemediationCoordinator {
             StoreLoad::CorruptQuarantined => (StoreData::default(), true),
         };
         RemediationStore::prune(&mut data, now_secs);
+        let patch = patch::PatchCoordinator::open(config.clone(), now_secs);
         Self {
             config,
             store,
             data,
-            corrupt_on_load,
+            corrupt_on_load: corrupt_on_load || patch.was_corrupt_on_load(),
+            patch,
         }
+    }
+
+    /// `PackagePatch` records (TASK-020).
+    pub fn patch_records(&self) -> &[patch::PatchRecord] {
+        self.patch.records()
+    }
+
+    /// Handles `OP_REMED_PROPOSE_PATCH = 9` (creates `pending_approval` only).
+    pub fn handle_propose_patch(
+        &mut self,
+        actor_uid: u32,
+        req: &retris_core::ProposePatchRequest,
+        now_secs: u64,
+        audit: &mut dyn RemediationAuditSink,
+    ) -> RemediationResponse {
+        self.patch.handle_propose(actor_uid, req, now_secs, audit)
     }
 
     pub fn was_corrupt_on_load(&self) -> bool {
@@ -141,6 +161,9 @@ impl RemediationCoordinator {
         now_secs: u64,
         audit: &mut dyn RemediationAuditSink,
     ) -> RemediationResponse {
+        if req.kind == retris_core::ActionKind::PackagePatch {
+            return self.patch.handle_ipc(actor_uid, req, now_secs, audit);
+        }
         match &req.op {
             RemediationOp::List {
                 state_filter,
