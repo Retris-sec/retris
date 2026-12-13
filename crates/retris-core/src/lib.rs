@@ -38,6 +38,7 @@ pub mod remediation;
 #[cfg(any(test, feature = "test-fixtures"))]
 #[doc(hidden)]
 pub mod ssh_journal_fixtures;
+pub mod vuln;
 
 pub use detection::{
     count_failed_passwords, BruteForceCounter, SshBruteForceFinding, SSH_BRUTE_FORCE_THRESHOLD,

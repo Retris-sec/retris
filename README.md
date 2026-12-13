@@ -28,7 +28,16 @@ Open-source Linux-first security agent and local security engine for Retris.
   default, detection-only).
 - `crates/retris-cli` — CLI binary. Supports `--version` (`-V`),
   `--help` (`-h`), `detect-ssh-brute-force --log <path>` (TASK-005),
-  `report-host-exposure` (TASK-007), and `report-host-exposure-summary [--top N]` (TASK-008).
+  `report-host-exposure` (TASK-007), `report-host-exposure-summary [--top N]` (TASK-008),
+  and `report-vulnerabilities --advisories <path> [--allow-stale] [--format text|json]` (TASK-017).
+
+## Offline Vulnerability Report (TASK-017)
+
+```sh
+cargo run -p retris-cli -- report-vulnerabilities --advisories /path/to/bundle.json --format text
+```
+
+Read-only, unprivileged, stateless offline vulnerability report for Fedora/RPM hosts (`ID=fedora` in `/etc/os-release`, fixed-argv `/usr/bin/rpm -qa`, excluding `gpg-pubkey` pseudo-packages). Compares installed EVR + `SOURCERPM` against an operator-supplied `schema_version: 1` JSON/YAML advisory bundle using pure-Rust `rpmvercmp`. Sets `staleness_warning: true` above 7 days and fails closed (`exit 1`) above 30 days unless `--allow-stale` is passed. Zero network egress, zero local state written, and no automated patching.
 
 ## Detection report (TASK-005)
 
