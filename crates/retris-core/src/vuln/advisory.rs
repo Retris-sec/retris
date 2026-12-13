@@ -78,8 +78,12 @@ pub fn parse_advisory_bundle(bytes: &[u8]) -> Result<AdvisoryBundle> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| Error::internal("advisory bundle is not valid utf-8"))?;
 
-    let bundle: AdvisoryBundle =
-        serde_yaml::from_str(text).map_err(|_| Error::internal("malformed advisory bundle"))?;
+    let bundle: AdvisoryBundle = if text.trim_start().starts_with('{') {
+        serde_json::from_str(text).or_else(|_| serde_yaml::from_str(text))
+    } else {
+        serde_yaml::from_str(text)
+    }
+    .map_err(|_| Error::internal("malformed advisory bundle"))?;
 
     if bundle.schema_version != ADVISORY_SCHEMA_VERSION {
         return Err(Error::internal(

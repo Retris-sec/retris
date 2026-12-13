@@ -23,8 +23,7 @@ use std::time::{Duration, Instant};
 
 use retris_core::{
     BlockRequest, ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, FirewallContext,
-    JsonlContext, JsonlEvent, PolicyEngine, PolicyMatch, Result, ScanResult, ScanSummary,
-    MAX_SCAN_OUTPUT_BYTES,
+    JsonlContext, JsonlEvent, PolicyEngine, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
 };
 use retrisd::remediation::{RemediationAuditSink, RemediationCoordinator};
 use retrisd::ssh_journal::{
@@ -350,6 +349,21 @@ fn run_daemon_loop(
     // TASK-010: cross-scan delta. Only successful scans feed the tracker;
     // a failed scan leaves it untouched (not "everything closed").
     let mut tracker = ConnectionTracker::new();
+    let rules = engine.rules();
+    let opened_idx: Vec<usize> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| !retris_core::is_counting_rule(r))
+        .map(|(i, _)| i)
+        .collect();
+    let counting_idx: Vec<usize> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| retris_core::is_counting_rule(r))
+        .map(|(i, _)| i)
+        .collect();
+    let mut batch_buf: Vec<u8> = Vec::new();
+    let mut line_buf: Vec<u8> = Vec::new();
     let interval = poll_interval(config);
 
     loop {
@@ -359,39 +373,87 @@ fn run_daemon_loop(
 
         let scan_start = Instant::now();
 
-        // Scan connections. A transient /proc failure must not kill the
-        // daemon: log and retry next cycle (systemd restart-loops on exit).
-        // Failed scans do not touch the tracker and emit nothing.
-        let events = match retris_core::scan_connections(&source_root(), &mut prev_udp_state) {
-            Ok(scan_result) => {
-                let now = retris_core::current_timestamp_pub();
-                let delta = tracker.observe(&scan_result.connections, now);
-                build_scan_events(engine, &scan_result.connections, &delta, &scan_result)
-            }
-            Err(e) => {
-                eprintln!("error: scan failed: {e}");
-                Vec::new()
-            }
-        };
+        // Scan connections and stream events in spec order (closed, opened,
+        // policy_match, scan_summary) under MAX_SCAN_OUTPUT_BYTES. Scoped so
+        // scan_result and delta are dropped before ssh_monitor.poll_once().
+        let pending_remed_inputs: Vec<retris_core::DetectionInput> = {
+            batch_buf.clear();
+            let mut truncated = false;
+            let mut remed_inputs: Vec<retris_core::DetectionInput> = Vec::new();
 
-        // Emit events under the per-scan output cap (TASK-010 Q3): once the
-        // cap is hit, drop the rest of this scan's events (valid prefix
-        // stays) and warn once on stderr.
-        let mut emitted: usize = 0;
-        let mut truncated = false;
-        for event in &events {
-            let json = serde_json::to_string(event)
-                .map_err(|_| Error::internal("cannot serialize event"))?;
-            if emitted + json.len() + 1 > MAX_SCAN_OUTPUT_BYTES {
-                truncated = true;
-                break;
+            match retris_core::scan_connections(&source_root(), &mut prev_udp_state) {
+                Ok(scan_result) => {
+                    let now = retris_core::current_timestamp_pub();
+                    let delta = tracker.observe(&scan_result.connections, now);
+                    let ts = retris_core::iso8601_pub(now);
+
+                    for c in &delta.closed {
+                        let ev = connection_delta_event(&ts, "connection_closed", c);
+                        if !append_scan_event(&ev, &mut batch_buf, &mut line_buf, &mut truncated)? {
+                            break;
+                        }
+                    }
+
+                    if !truncated {
+                        for c in &delta.opened {
+                            let ev = connection_delta_event(&ts, "connection_opened", c);
+                            if !append_scan_event(
+                                &ev,
+                                &mut batch_buf,
+                                &mut line_buf,
+                                &mut truncated,
+                            )? {
+                                break;
+                            }
+                        }
+                    }
+
+                    if !truncated || remediation.is_some() {
+                        for group in [
+                            engine.evaluate_subset(&opened_idx, &delta.opened),
+                            engine.evaluate_subset(&counting_idx, &scan_result.connections),
+                        ] {
+                            for ev in group {
+                                if !truncated {
+                                    let _ = append_scan_event(
+                                        &ev,
+                                        &mut batch_buf,
+                                        &mut line_buf,
+                                        &mut truncated,
+                                    )?;
+                                }
+                                if remediation.is_some() && ev.event_type == "policy_match" {
+                                    if let Some(input) = extract_remed_input(&ev) {
+                                        remed_inputs.push(input);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !truncated {
+                        let summary_ev = scan_summary_event(ts, &scan_result, &delta);
+                        let _ = append_scan_event(
+                            &summary_ev,
+                            &mut batch_buf,
+                            &mut line_buf,
+                            &mut truncated,
+                        )?;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("error: scan failed: {e}");
+                }
             }
-            emitted += json.len() + 1;
-            write_event(output, &json)?;
-        }
-        if truncated {
-            eprintln!("warning: scan output truncated");
-        }
+
+            if !batch_buf.is_empty() {
+                write_batch(output, &batch_buf)?;
+            }
+            if truncated {
+                eprintln!("warning: scan output truncated");
+            }
+            remed_inputs
+        };
 
         // TASK-013: one SSH journal poll per cycle. Detection only —
         // the monitor never reaches the firewall apply path (AC3).
@@ -415,37 +477,8 @@ fn run_daemon_loop(
                 let now = retris_core::current_timestamp_pub();
                 let root = source_root();
                 let mut sink = LoopRemedAudit(&mut *output);
-                for event in &events {
-                    if event.event_type != "policy_match" {
-                        continue;
-                    }
-                    let Ok(remote_addr) = event.context.remote_addr.parse::<std::net::Ipv4Addr>()
-                    else {
-                        continue;
-                    };
-                    let Ok(protocol) = retris_core::BlockProtocol::parse(&event.context.protocol)
-                    else {
-                        continue;
-                    };
-                    let port = if event.context.remote_port > 0 {
-                        event.context.remote_port
-                    } else {
-                        event.context.local_port
-                    };
-                    if port == 0 {
-                        continue;
-                    }
-                    let input = retris_core::DetectionInput::PolicyAlert {
-                        rule_id: event.rule_id.clone().unwrap_or_default(),
-                        severity: event
-                            .severity
-                            .clone()
-                            .unwrap_or_else(|| "medium".to_string()),
-                        remote_addr,
-                        protocol,
-                        remote_port: port,
-                    };
-                    let _ = coord.propose_from_detection(&input, 0, &root, now, &mut sink);
+                for input in &pending_remed_inputs {
+                    let _ = coord.propose_from_detection(input, 0, &root, now, &mut sink);
                 }
                 coord.tick_async_verify(now, &mut sink);
             }
@@ -474,65 +507,20 @@ fn run_daemon_loop(
     Ok(())
 }
 
-/// Builds one scan's events in spec order (TASK-010): closed (key asc),
-/// opened (key asc), policy_match, then scan_summary.
-///
-/// Q1 partition: listen and non-counting outbound rules evaluate only the
-/// newly opened connections; counting outbound rules (window/min/unique)
-/// evaluate the full current set every scan — the engine itself is
-/// unchanged, only the input slice differs. Rule order is preserved within
-/// each group; groups emit opened-group first, then counting-group (an
-/// accepted simplification: ordering only matters within each group).
-fn build_scan_events(
-    engine: &PolicyEngine,
-    all: &[ConnectionEntry],
-    delta: &Delta,
-    scan: &ScanResult,
-) -> Vec<JsonlEvent> {
-    let ts = retris_core::iso8601_pub(retris_core::current_timestamp_pub());
-    let mut events = Vec::new();
-
-    for c in &delta.closed {
-        events.push(JsonlEvent {
-            timestamp: ts.clone(),
-            event_type: "connection_closed".to_string(),
-            rule_id: None,
-            severity: None,
-            summary: None,
-            firewall: None,
-            context: JsonlContext::from(c),
-        });
+fn connection_delta_event(ts: &str, event_type: &str, c: &ConnectionEntry) -> JsonlEvent {
+    JsonlEvent {
+        timestamp: ts.to_string(),
+        event_type: event_type.to_string(),
+        rule_id: None,
+        severity: None,
+        summary: None,
+        firewall: None,
+        context: JsonlContext::from(c),
     }
-    for c in &delta.opened {
-        events.push(JsonlEvent {
-            timestamp: ts.clone(),
-            event_type: "connection_opened".to_string(),
-            rule_id: None,
-            severity: None,
-            summary: None,
-            firewall: None,
-            context: JsonlContext::from(c),
-        });
-    }
+}
 
-    let rules = engine.rules();
-    let opened_idx: Vec<usize> = rules
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| !retris_core::is_counting_rule(r))
-        .map(|(i, _)| i)
-        .collect();
-    let counting_idx: Vec<usize> = rules
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| retris_core::is_counting_rule(r))
-        .map(|(i, _)| i)
-        .collect();
-    events.extend(engine.evaluate_subset(&opened_idx, &delta.opened));
-    events.extend(engine.evaluate_subset(&counting_idx, all));
-
-    let _: Option<PolicyMatch> = None; // (partition uses is_counting_rule)
-    events.push(JsonlEvent {
+fn scan_summary_event(ts: String, scan: &ScanResult, delta: &Delta) -> JsonlEvent {
+    JsonlEvent {
         timestamp: ts,
         event_type: "scan_summary".to_string(),
         rule_id: None,
@@ -559,8 +547,75 @@ fn build_scan_events(
             exposure_class: String::new(),
             is_listen: false,
         },
-    });
-    events
+    }
+}
+
+fn append_scan_event(
+    event: &JsonlEvent,
+    batch_buf: &mut Vec<u8>,
+    line_buf: &mut Vec<u8>,
+    truncated: &mut bool,
+) -> Result<bool> {
+    if *truncated {
+        return Ok(false);
+    }
+    line_buf.clear();
+    serde_json::to_writer(&mut *line_buf, event)
+        .map_err(|_| Error::internal("cannot serialize event"))?;
+    line_buf.push(b'\n');
+    if batch_buf.len() + line_buf.len() > MAX_SCAN_OUTPUT_BYTES {
+        *truncated = true;
+        return Ok(false);
+    }
+    batch_buf.extend_from_slice(line_buf);
+    Ok(true)
+}
+
+fn extract_remed_input(event: &JsonlEvent) -> Option<retris_core::DetectionInput> {
+    let remote_addr = event
+        .context
+        .remote_addr
+        .parse::<std::net::Ipv4Addr>()
+        .ok()?;
+    let protocol = retris_core::BlockProtocol::parse(&event.context.protocol).ok()?;
+    let port = if event.context.remote_port > 0 {
+        event.context.remote_port
+    } else {
+        event.context.local_port
+    };
+    if port == 0 {
+        return None;
+    }
+    Some(retris_core::DetectionInput::PolicyAlert {
+        rule_id: event.rule_id.clone().unwrap_or_default(),
+        severity: event
+            .severity
+            .clone()
+            .unwrap_or_else(|| "medium".to_string()),
+        remote_addr,
+        protocol,
+        remote_port: port,
+    })
+}
+
+/// Writes a pre-serialized JSONL batch in one syscall/lock.
+fn write_batch(output: &mut Output, bytes: &[u8]) -> Result<()> {
+    match output {
+        Output::Stdout => {
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(bytes)
+                .map_err(|_| Error::internal("cannot write to stdout"))?;
+            stdout
+                .flush()
+                .map_err(|_| Error::internal("cannot flush stdout"))?;
+        }
+        Output::File(file) => {
+            file.write_all(bytes)
+                .map_err(|_| Error::internal("cannot write to file"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes one JSON line (event + `\n`) in a single `write_all`.
