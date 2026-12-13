@@ -98,12 +98,8 @@ impl RemediationStore {
     /// Prunes expired terminal records (> 30 days) and bounds to `MAX_REMEDIATION_RECORDS`.
     pub fn prune(data: &mut StoreData, now_secs: u64) {
         data.records.retain(|r| {
-            if r.state.is_terminal()
-                && now_secs.saturating_sub(r.updated_at) > TERMINAL_RETENTION_SECS
-            {
-                return false;
-            }
-            true
+            !(r.state.is_terminal()
+                && now_secs.saturating_sub(r.updated_at) > TERMINAL_RETENTION_SECS)
         });
         while data.records.len() > MAX_REMEDIATION_RECORDS {
             if let Some(idx) = data.records.iter().position(|r| r.state.is_terminal()) {
