@@ -1,0 +1,41 @@
+//! Offline distro-aware vulnerability reporting core (TASK-017).
+//!
+//! Pure, unprivileged, stateless vulnerability matching against
+//! operator-supplied offline advisory bundles. Zero network egress and
+//! zero persistent state.
+
+pub mod advisory;
+pub mod evr;
+pub mod inventory;
+pub mod report;
+
+pub use advisory::{
+    parse_advisory_bundle, parse_rfc3339_utc, AdvisoryBundle, AdvisoryRecord, AffectedPackage,
+    Severity, ADVISORY_SCHEMA_VERSION,
+};
+pub use evr::{compare_evr, rpmvercmp, Evr};
+pub use inventory::{
+    check_os_release_fedora, extract_source_rpm_name, parse_rpm_qa_output, InstalledPackage,
+    PackageInventory, PROD_RPM_PATH, RPM_QUERY_FORMAT,
+};
+pub use report::{
+    evaluate_vulnerabilities, render_json, render_text, sanitise_text, Confidence, ReportStatus,
+    VulnAsset, VulnEvidence, VulnFindingDetail, VulnReport, VulnReportEntry, VulnRiskContext,
+};
+
+/// Maximum bytes read from `rpm -qa` stdout.
+pub const MAX_RPM_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of installed packages accepted from `rpm -qa`.
+pub const MAX_PACKAGES: usize = 20_000;
+/// Maximum bytes read from an operator-supplied advisory bundle.
+pub const MAX_ADVISORY_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum advisory records accepted in one bundle.
+pub const MAX_ADVISORY_RECORDS: usize = 50_000;
+/// Maximum bytes per line for `rpm -qa` and `/etc/os-release` parsing.
+pub const MAX_LINE_BYTES: usize = 65_536;
+/// Feed age threshold (7 days) above which `staleness_warning` is true.
+pub const STALE_WARN_SECS: i64 = 7 * 86_400;
+/// Feed age threshold (30 days) above which the report fails closed unless `--allow-stale`.
+pub const STALE_FAIL_SECS: i64 = 30 * 86_400;
+/// Maximum allowed future clock skew for `generated_at_utc` (24 hours).
+pub const MAX_FUTURE_SKEW_SECS: i64 = 86_400;

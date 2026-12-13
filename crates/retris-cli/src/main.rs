@@ -53,12 +53,14 @@ use retris_core::{
 
 mod commands;
 use commands::remediation::{parse_remediation_args, run_remediation, RemediationArgs};
+use commands::vuln::{parse_vuln_args, run_report_vulnerabilities, ReportVulnArgs};
 
 const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force --log \
      <path>|report-host-exposure|report-host-exposure-summary [--top N]|block --socket \
      <path> --source <ipv4> --protocol <tcp|udp> --port <n> [--duration <secs>] [--reason \
      <text>]|unblock --socket <path> --source <ipv4> --protocol <tcp|udp> --port <n> \
-     [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...]";
+     [--reason <text>]|remediation <list|show|dry-run|approve|reject|rollback> --socket <path> ...|\
+     report-vulnerabilities --advisories <path> [--allow-stale] [--format text|json]]";
 
 /// The commands this CLI understands. Binary-private: parsing is
 /// an internal detail, not a public contract.
@@ -72,6 +74,7 @@ enum Command {
     Block(BlockArgs),
     Unblock(BlockArgs),
     Remediation(RemediationArgs),
+    ReportVulnerabilities(ReportVulnArgs),
 }
 
 /// Operator firewall request arguments (TASK-011). Raw spellings
@@ -131,6 +134,10 @@ fn run(args: &[String]) -> std::result::Result<(), RunFailure> {
         Command::Block(args) => firewall_op(FirewallOp::Apply, &args)?,
         Command::Unblock(args) => firewall_op(FirewallOp::Remove, &args)?,
         Command::Remediation(args) => run_remediation(&args)?,
+        Command::ReportVulnerabilities(args) => {
+            let out = run_report_vulnerabilities(&args)?;
+            print!("{out}");
+        }
     }
     Ok(())
 }
@@ -165,6 +172,9 @@ fn parse(args: &[String]) -> Result<Command> {
         }
         [cmd, rest @ ..] if cmd == "remediation" => {
             Ok(Command::Remediation(parse_remediation_args(rest)?))
+        }
+        [cmd, rest @ ..] if cmd == "report-vulnerabilities" => {
+            Ok(Command::ReportVulnerabilities(parse_vuln_args(rest)?))
         }
         _ => Err(Error::usage("invalid arguments")),
     }
