@@ -25,6 +25,7 @@
 //! [`BlockRequest`], [`BlockProtocol`], [`LockoutContext`], and the
 //! nft argv builders/parsers (TASK-011).
 
+pub mod cloud;
 pub mod detection;
 pub mod error;
 pub mod exposure;
