@@ -153,6 +153,19 @@ pub struct VulnReportEntry {
     pub risk_context: VulnRiskContext,
 }
 
+/// Split exposure-correlation counters matching the PostureScorecardV1
+/// contract (`TASK-030`, `D-029` spec §8).
+///
+/// Counter units are kept explicit and are never summed across units:
+/// owner counters count distinct PIDs; `unknown_owner_sockets` counts sockets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CorrelationCounters {
+    pub unmapped_socket_owners: usize,
+    pub unknown_owner_sockets: usize,
+    pub mapped_socket_owners: usize,
+    pub collection_capped: bool,
+}
+
 /// Full offline vulnerability report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VulnReport {
@@ -166,6 +179,7 @@ pub struct VulnReport {
     pub advisories_evaluated: usize,
     pub exposure_correlation_status: ExposureCorrelationStatus,
     pub unmapped_socket_owners: usize,
+    pub correlation_counters: CorrelationCounters,
     pub findings: Vec<VulnReportEntry>,
 }
 
@@ -299,6 +313,7 @@ pub fn evaluate_vulnerabilities(
         advisories_evaluated: bundle.advisories.len(),
         exposure_correlation_status: ExposureCorrelationStatus::Disabled,
         unmapped_socket_owners: 0,
+        correlation_counters: CorrelationCounters::default(),
         findings: dedup.into_values().collect(),
     })
 }
@@ -311,24 +326,41 @@ pub fn correlate_exposure(
     exe_to_packages: &BTreeMap<String, Vec<InstalledPackage>>,
     unknown_socket_count: usize,
 ) {
-    let mut unmapped_owners = unknown_socket_count;
+    correlate_exposure_with_cap(
+        report,
+        observations,
+        exe_to_packages,
+        unknown_socket_count,
+        false,
+    );
+}
+
+/// Same as [`correlate_exposure`], additionally recording whether collector
+/// resource limits capped correlation inputs (`TASK-030`, spec §8).
+pub fn correlate_exposure_with_cap(
+    report: &mut VulnReport,
+    observations: &[SocketExeObservation],
+    exe_to_packages: &BTreeMap<String, Vec<InstalledPackage>>,
+    unknown_socket_count: usize,
+    collection_capped: bool,
+) {
+    let mut mapped_pids: BTreeSet<u32> = BTreeSet::new();
     let mut unmapped_pids: BTreeSet<u32> = BTreeSet::new();
     let mut mapped_observations: Vec<(&SocketExeObservation, &[InstalledPackage])> = Vec::new();
 
     for obs in observations {
         match obs.exe_path.as_deref() {
             Some(path) => match exe_to_packages.get(path) {
-                Some(pkgs) if !pkgs.is_empty() => mapped_observations.push((obs, pkgs.as_slice())),
+                Some(pkgs) if !pkgs.is_empty() => {
+                    mapped_pids.insert(obs.pid);
+                    mapped_observations.push((obs, pkgs.as_slice()));
+                }
                 _ => {
-                    if unmapped_pids.insert(obs.pid) {
-                        unmapped_owners += 1;
-                    }
+                    unmapped_pids.insert(obs.pid);
                 }
             },
             None => {
-                if unmapped_pids.insert(obs.pid) {
-                    unmapped_owners += 1;
-                }
+                unmapped_pids.insert(obs.pid);
             }
         }
     }
@@ -363,12 +395,21 @@ pub fn correlate_exposure(
         entry.risk_context.exposure_correlated = !entry.risk_context.exposed_sockets.is_empty();
     }
 
-    report.unmapped_socket_owners = unmapped_owners;
-    report.exposure_correlation_status = if unmapped_owners > 0 {
-        ExposureCorrelationStatus::PartialUnprivileged
-    } else {
-        ExposureCorrelationStatus::Complete
+    let unmapped_owner_count = unmapped_pids.len();
+    let legacy_unmapped_total = unknown_socket_count.saturating_add(unmapped_owner_count);
+    report.unmapped_socket_owners = legacy_unmapped_total;
+    report.correlation_counters = CorrelationCounters {
+        unmapped_socket_owners: unmapped_owner_count,
+        unknown_owner_sockets: unknown_socket_count,
+        mapped_socket_owners: mapped_pids.len(),
+        collection_capped,
     };
+    report.exposure_correlation_status =
+        if unknown_socket_count > 0 || unmapped_owner_count > 0 || collection_capped {
+            ExposureCorrelationStatus::PartialUnprivileged
+        } else {
+            ExposureCorrelationStatus::Complete
+        };
 }
 
 /// Attaches optional local KEV/EPSS enrichment metadata to matching findings.
@@ -731,5 +772,122 @@ mod tests {
         assert!(js.contains("\"unmapped_socket_owners\":2"));
         assert!(js.contains("\"local_binding_only\":true"));
         assert!(js.contains("\"kev\":true,\"epss\":0.875"));
+    }
+
+    #[test]
+    fn split_correlation_counters_disabled_partial_complete_and_capped() {
+        let pkgs =
+            parse_rpm_qa_output("xz-libs\t0\t5.6.0\t1.fc44\tx86_64\txz-5.6.0-1.fc44.src.rpm\n")
+                .expect("pkgs");
+        let bundle = sample_bundle();
+        let now = parse_rfc3339_utc("2026-12-13T12:05:00Z").expect("valid time");
+
+        // Disabled (default after evaluate_vulnerabilities)
+        let disabled = evaluate_vulnerabilities(&pkgs, &bundle, now, false).expect("eval");
+        assert_eq!(
+            disabled.exposure_correlation_status,
+            ExposureCorrelationStatus::Disabled
+        );
+        assert_eq!(
+            disabled.correlation_counters,
+            CorrelationCounters::default()
+        );
+
+        // Partial with distinct mapped/unmapped PIDs and unknown sockets
+        let mut partial = disabled.clone();
+        let obs = vec![
+            SocketExeObservation {
+                protocol: SocketProtocol::Tcp,
+                local_addr: "0.0.0.0".to_owned(),
+                local_port: 443,
+                exposure_class: ExposureClass::Any,
+                pid: 100,
+                process_comm: "xz-daemon".to_owned(),
+                exe_path: Some("/usr/bin/xz-daemon".to_owned()),
+                exe_deleted: false,
+            },
+            SocketExeObservation {
+                protocol: SocketProtocol::Tcp6,
+                local_addr: "::".to_owned(),
+                local_port: 8443,
+                exposure_class: ExposureClass::Any,
+                pid: 100, // same PID, must count once
+                process_comm: "xz-daemon".to_owned(),
+                exe_path: Some("/usr/bin/xz-daemon".to_owned()),
+                exe_deleted: false,
+            },
+            SocketExeObservation {
+                protocol: SocketProtocol::Tcp,
+                local_addr: "127.0.0.1".to_owned(),
+                local_port: 9000,
+                exposure_class: ExposureClass::Loopback,
+                pid: 200,
+                process_comm: "other".to_owned(),
+                exe_path: None,
+                exe_deleted: false,
+            },
+            SocketExeObservation {
+                protocol: SocketProtocol::Tcp,
+                local_addr: "127.0.0.1".to_owned(),
+                local_port: 9001,
+                exposure_class: ExposureClass::Loopback,
+                pid: 200, // same unmapped PID, must count once
+                process_comm: "other".to_owned(),
+                exe_path: Some("/usr/bin/unmapped".to_owned()),
+                exe_deleted: false,
+            },
+        ];
+        let mut exe_map = BTreeMap::new();
+        exe_map.insert("/usr/bin/xz-daemon".to_owned(), pkgs.clone());
+        correlate_exposure_with_cap(&mut partial, &obs, &exe_map, 3, false);
+        assert_eq!(
+            partial.exposure_correlation_status,
+            ExposureCorrelationStatus::PartialUnprivileged
+        );
+        assert_eq!(partial.unmapped_socket_owners, 4); // legacy: 3 unknown sockets + 1 PID
+        assert_eq!(
+            partial.correlation_counters,
+            CorrelationCounters {
+                unmapped_socket_owners: 1,
+                unknown_owner_sockets: 3,
+                mapped_socket_owners: 1,
+                collection_capped: false,
+            }
+        );
+
+        // Capped with zero unmapped/unknown still forces PartialUnprivileged
+        let mut capped = disabled.clone();
+        correlate_exposure_with_cap(&mut capped, &obs[..2], &exe_map, 0, true);
+        assert_eq!(
+            capped.exposure_correlation_status,
+            ExposureCorrelationStatus::PartialUnprivileged
+        );
+        assert_eq!(
+            capped.correlation_counters,
+            CorrelationCounters {
+                unmapped_socket_owners: 0,
+                unknown_owner_sockets: 0,
+                mapped_socket_owners: 1,
+                collection_capped: true,
+            }
+        );
+
+        // Complete
+        let mut complete = disabled;
+        correlate_exposure_with_cap(&mut complete, &obs[..2], &exe_map, 0, false);
+        assert_eq!(
+            complete.exposure_correlation_status,
+            ExposureCorrelationStatus::Complete
+        );
+        assert_eq!(complete.unmapped_socket_owners, 0);
+        assert_eq!(
+            complete.correlation_counters,
+            CorrelationCounters {
+                unmapped_socket_owners: 0,
+                unknown_owner_sockets: 0,
+                mapped_socket_owners: 1,
+                collection_capped: false,
+            }
+        );
     }
 }

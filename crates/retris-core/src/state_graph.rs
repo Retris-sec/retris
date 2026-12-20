@@ -651,6 +651,7 @@ mod tests {
             advisories_evaluated: 1,
             exposure_correlation_status: ExposureCorrelationStatus::Complete,
             unmapped_socket_owners: 0,
+            correlation_counters: Default::default(),
             findings,
         }
     }
