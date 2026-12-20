@@ -34,6 +34,7 @@ pub mod hardening;
 pub mod ipc;
 pub mod monitor;
 pub mod remediation;
+pub mod scorecard;
 /// Synthetic SSH journal fixtures (TASK-013). Test-only: compiled for
 /// this crate's tests and, via the `test-fixtures` feature, for the
 /// `retrisd` integration tests. Not part of the product surface.

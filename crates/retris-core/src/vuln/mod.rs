@@ -26,10 +26,10 @@ pub use inventory::{
     PackageInventory, PROD_RPM_PATH, RPM_QUERY_FORMAT,
 };
 pub use report::{
-    apply_enrichment, correlate_exposure, evaluate_vulnerabilities, render_json, render_text,
-    sanitise_text, Confidence, ExposedSocketContext, ExposureCorrelationStatus, MatchConfidence,
-    ReportStatus, SocketExeObservation, VulnAsset, VulnEvidence, VulnFindingDetail, VulnReport,
-    VulnReportEntry, VulnRiskContext,
+    apply_enrichment, correlate_exposure, correlate_exposure_with_cap, evaluate_vulnerabilities,
+    render_json, render_text, sanitise_text, Confidence, CorrelationCounters, ExposedSocketContext,
+    ExposureCorrelationStatus, MatchConfidence, ReportStatus, SocketExeObservation, VulnAsset,
+    VulnEvidence, VulnFindingDetail, VulnReport, VulnReportEntry, VulnRiskContext,
 };
 pub use sha256::{digests_equal, parse_sha256_file_content, parse_sha256_hex, sha256_hex};
 pub use sync::{
