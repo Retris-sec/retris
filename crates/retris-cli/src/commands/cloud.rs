@@ -10,9 +10,10 @@ use retris_core::cloud::transport::{
     generate_nonce_hex, invoke_curl_post, read_os_release, read_uptime_secs, DEFAULT_CURL_PATH,
 };
 use retris_core::cloud::{
-    compute_state_hash, encode_ingest_batch, load_credentials, render_status_json,
-    render_status_text, save_credentials, sign_request_hmac, validate_uuid, CloudCredentials,
-    HostHeartbeat, IngestBatch, PostureSummary, CLOUD_SCHEMA_VERSION,
+    compute_state_hash, encode_ingest_batch, load_credentials, load_policy_state,
+    render_policy_state_json, render_status_json, render_status_text, rollback_local_policy,
+    save_credentials, sign_request_hmac, validate_uuid, CloudCredentials, HostHeartbeat,
+    IngestBatch, PolicyState, PostureSummary, CLOUD_SCHEMA_VERSION,
 };
 use retris_core::vuln::sync::{format_rfc3339_utc, validate_source_url};
 use retris_core::{Error, ErrorKind, Result, VERSION};
@@ -53,12 +54,20 @@ pub enum CloudArgs {
         allow_localhost: bool,
         format: CloudFormat,
     },
+    PolicyStatus {
+        state_dir: Option<PathBuf>,
+        format: CloudFormat,
+    },
+    PolicyRollback {
+        state_dir: Option<PathBuf>,
+        format: CloudFormat,
+    },
 }
 
 pub fn parse_cloud_args(args: &[String]) -> Result<CloudArgs> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(Error::usage(
-            "cloud requires a subcommand (enroll|rotate-key|status|push-once|disable)",
+            "cloud requires a subcommand (enroll|rotate-key|status|push-once|disable|policy-status|policy-rollback)",
         ));
     };
 
@@ -70,8 +79,39 @@ pub fn parse_cloud_args(args: &[String]) -> Result<CloudArgs> {
         }),
         "status" => parse_status(rest),
         "push-once" => parse_push_once(rest),
+        "policy-status" => {
+            let (state_dir, format) = parse_state_dir_and_format(rest, "policy-status")?;
+            Ok(CloudArgs::PolicyStatus { state_dir, format })
+        }
+        "policy-rollback" => {
+            let (state_dir, format) = parse_state_dir_and_format(rest, "policy-rollback")?;
+            Ok(CloudArgs::PolicyRollback { state_dir, format })
+        }
         _ => Err(Error::usage("unknown cloud subcommand")),
     }
+}
+
+fn parse_state_dir_and_format(
+    args: &[String],
+    sub: &str,
+) -> Result<(Option<PathBuf>, CloudFormat)> {
+    let mut state_dir = None;
+    let mut format = CloudFormat::Text;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" => {
+                state_dir = Some(PathBuf::from(next_val(args, &mut i, "--state-dir")?));
+            }
+            "--format" => {
+                let f = next_val(args, &mut i, "--format")?;
+                format = parse_format(&f)?;
+            }
+            _ => return Err(Error::usage(format!("invalid flag for cloud {sub}"))),
+        }
+        i += 1;
+    }
+    Ok((state_dir, format))
 }
 
 fn parse_enroll(args: &[String]) -> Result<CloudArgs> {
@@ -246,6 +286,21 @@ fn now_epoch_secs() -> Result<u64> {
         .map_err(|e| Error::new(ErrorKind::Internal, format!("system clock error: {e}")))
 }
 
+fn format_policy_state(state: &PolicyState, format: &CloudFormat) -> String {
+    match format {
+        CloudFormat::Json => format!("{}\n", render_policy_state_json(state)),
+        CloudFormat::Text => format!(
+            "active_revision: {}\nmin_accepted_revision: {}\npinned_tenant_id: {}\npolicy_id: {}\nkey_id: {}\nexpires_at_utc: {}\n",
+            state.active_revision,
+            state.min_accepted_revision,
+            state.pinned_tenant_id.as_deref().unwrap_or("none"),
+            state.policy_id.as_deref().unwrap_or("none"),
+            state.key_id.as_deref().unwrap_or("none"),
+            state.expires_at_utc.as_deref().unwrap_or("none"),
+        ),
+    }
+}
+
 pub fn run_cloud(args: &CloudArgs) -> Result<String> {
     match args {
         CloudArgs::Enroll {
@@ -317,6 +372,28 @@ pub fn run_cloud(args: &CloudArgs) -> Result<String> {
                 CloudFormat::Text => render_status_text(creds.as_ref()),
                 CloudFormat::Json => format!("{}\n", render_status_json(creds.as_ref())),
             })
+        }
+        CloudArgs::PolicyStatus { state_dir, format } => {
+            let dir = match state_dir {
+                Some(d) => d.clone(),
+                None => default_state_dir()?,
+            };
+            let state = load_policy_state(&dir)?;
+            Ok(format_policy_state(&state, format))
+        }
+        CloudArgs::PolicyRollback { state_dir, format } => {
+            let dir = match state_dir {
+                Some(d) => d.clone(),
+                None => default_state_dir()?,
+            };
+            let now = i64::try_from(now_epoch_secs()?).unwrap_or(0);
+            let state = rollback_local_policy(&dir, now)?;
+            let ts = format_rfc3339_utc(now).unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+            eprintln!(
+                "{{\"timestamp\":\"{}\",\"event_type\":\"policy_rolled_back\",\"active_revision\":{},\"min_accepted_revision\":{}}}",
+                ts, state.active_revision, state.min_accepted_revision
+            );
+            Ok(format_policy_state(&state, format))
         }
         CloudArgs::PushOnce {
             state_dir,
@@ -629,6 +706,78 @@ mod tests {
         .expect_err("offline must fail cleanly");
         assert_eq!(err.kind(), ErrorKind::Internal);
         assert!(!load_credentials(&dir).unwrap().unwrap().revoked);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_status_and_rollback_cli_lifecycle() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("policy-cli");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        // Empty state: status shows active_revision 0, rollback errors cleanly without bumping floor
+        let st_txt = run_cloud(
+            &parse_cloud_args(&["policy-status".into(), "--state-dir".into(), dir_s.clone()])
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(st_txt.contains("active_revision: 0"));
+        assert!(st_txt.contains("min_accepted_revision: 0"));
+
+        let st_json = run_cloud(
+            &parse_cloud_args(&[
+                "policy-status".into(),
+                "--state-dir".into(),
+                dir_s.clone(),
+                "--format".into(),
+                "json".into(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(st_json.contains("\"active_revision\":0"));
+
+        let rb_empty = run_cloud(
+            &parse_cloud_args(&[
+                "policy-rollback".into(),
+                "--state-dir".into(),
+                dir_s.clone(),
+            ])
+            .unwrap(),
+        );
+        assert!(rb_empty.is_err());
+        assert_eq!(load_policy_state(&dir).unwrap().min_accepted_revision, 0);
+
+        // Apply golden vector bundle (note: valid in 2026-12-22..2026-12-29), then rollback
+        const GOLDEN_PUB: &str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+        const GOLDEN_BUNDLE: &[u8] = br#"{"schema_version":1,"policy_id":"11111111-1111-4111-8111-111111111111","tenant_id":"22222222-2222-4222-8222-222222222222","target_host_id":null,"revision":1,"key_id":"golden-test-key-1","issued_at_utc":"2026-12-22T12:00:00Z","expires_at_utc":"2026-12-29T12:00:00Z","payload":{"scan_interval_secs":60,"cloud_sync_interval_secs":180,"cloud_sync_timeout_secs":20},"signature_ed25519_hex":"c2549eb3e17e4743b6d83277155e683a5f106fd4dcb6050afa7f7b50b793796de3bb332f8b39f5169cf0fab621f21676e6dbf2da23729f34c2cebba52e22260f"}"#;
+        let keys =
+            retris_core::cloud::validate_policy_signing_public_keys(&[GOLDEN_PUB.into()]).unwrap();
+        retris_core::cloud::apply_verified_policy(
+            &dir,
+            GOLDEN_BUNDLE,
+            "33333333-3333-4333-8333-333333333333",
+            &keys,
+            1_797_940_800,
+        )
+        .unwrap();
+
+        let rb_ok = run_cloud(
+            &parse_cloud_args(&[
+                "policy-rollback".into(),
+                "--state-dir".into(),
+                dir_s,
+                "--format".into(),
+                "json".into(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(rb_ok.contains("\"active_revision\":0"));
+        assert!(rb_ok.contains("\"min_accepted_revision\":2"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

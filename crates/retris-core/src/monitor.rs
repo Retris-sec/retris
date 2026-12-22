@@ -129,6 +129,12 @@ pub struct DaemonConfig {
     /// Allow `http://localhost` / loopback endpoints for local testing only (default false).
     #[serde(default)]
     pub cloud_sync_allow_localhost: bool,
+    /// Opt-in pull-only signed T2 fleet policy (TASK-039). Default false: zero policy pulls.
+    #[serde(default)]
+    pub allow_remote_policy: bool,
+    /// Out-of-band pinned lowercase 64-char hex Ed25519 verifying keys (1..=4 when enabled).
+    #[serde(default)]
+    pub policy_signing_public_keys: Vec<String>,
 }
 
 fn default_scan_interval() -> u64 {
@@ -189,6 +195,19 @@ impl DaemonConfig {
             .contains(&self.cloud_sync_timeout_secs)
         {
             return Err(Error::usage("cloud sync timeout out of range"));
+        }
+        if self.allow_remote_policy {
+            if !self.cloud_sync_enabled {
+                return Err(Error::usage(
+                    "allow_remote_policy requires cloud_sync_enabled",
+                ));
+            }
+            if self.cloud_sync_state_dir.is_none() {
+                return Err(Error::usage(
+                    "allow_remote_policy requires cloud_sync_state_dir",
+                ));
+            }
+            crate::cloud::validate_policy_signing_public_keys(&self.policy_signing_public_keys)?;
         }
         Ok(())
     }
@@ -1407,6 +1426,8 @@ mod tests {
             cloud_sync_curl_path: None,
             cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
             cloud_sync_allow_localhost: false,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         };
         assert!(config.validate().is_ok());
     }
@@ -1437,6 +1458,8 @@ mod tests {
             cloud_sync_curl_path: None,
             cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
             cloud_sync_allow_localhost: false,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1468,9 +1491,64 @@ mod tests {
             cloud_sync_curl_path: None,
             cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
             cloud_sync_allow_localhost: false,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
+    }
+
+    #[test]
+    fn daemon_config_validates_allow_remote_policy_invariants() {
+        const VALID_KEY: &str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+        let base = DaemonConfig {
+            scan_interval_secs: 30,
+            rules_path: "/etc/retris/rules.yaml".to_string(),
+            output_path: None,
+            ipc_socket_path: None,
+            firewall_control_enabled: false,
+            nft_path: None,
+            ssh_journal_enabled: false,
+            journalctl_path: None,
+            ssh_cursor_path: None,
+            remediation_enabled: false,
+            remediation_state_path: None,
+            remediation_verify_window_secs: 30,
+            patch_remediation_enabled: false,
+            patch_state_path: None,
+            patch_helper_path: None,
+            patch_rpm_path: None,
+            patch_df_path: None,
+            cloud_sync_enabled: true,
+            cloud_sync_state_dir: Some("/var/lib/retris/cloud".to_string()),
+            cloud_sync_interval_secs: DEFAULT_CLOUD_SYNC_INTERVAL_SECS,
+            cloud_sync_curl_path: None,
+            cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
+            cloud_sync_allow_localhost: false,
+            allow_remote_policy: true,
+            policy_signing_public_keys: vec![VALID_KEY.to_string()],
+        };
+        assert!(base.validate().is_ok());
+
+        let mut no_sync = base.clone();
+        no_sync.cloud_sync_enabled = false;
+        assert!(no_sync.validate().is_err());
+
+        let mut no_dir = base.clone();
+        no_dir.cloud_sync_state_dir = None;
+        assert!(no_dir.validate().is_err());
+
+        let mut no_keys = base.clone();
+        no_keys.policy_signing_public_keys.clear();
+        assert!(no_keys.validate().is_err());
+
+        let mut upper_key = base.clone();
+        upper_key.policy_signing_public_keys = vec![VALID_KEY.to_ascii_uppercase()];
+        assert!(upper_key.validate().is_err());
+
+        let mut too_many = base.clone();
+        too_many.policy_signing_public_keys = vec![VALID_KEY.to_string(); 5];
+        assert!(too_many.validate().is_err());
     }
 
     #[test]
