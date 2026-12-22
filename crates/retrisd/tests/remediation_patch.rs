@@ -133,6 +133,8 @@ exit 2"#,
             cloud_sync_allow_localhost: false,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         }
     }
 }

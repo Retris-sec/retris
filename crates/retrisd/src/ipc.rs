@@ -559,11 +559,10 @@ fn reap_expired(config: &DaemonConfig, audit: &Arc<Mutex<Output>>) {
 pub fn spawn(
     config: &DaemonConfig,
     socket_path: String,
-    audit_output: Output,
+    audit: Arc<Mutex<Output>>,
     remediation: Option<Arc<Mutex<RemediationCoordinator>>>,
 ) {
     let config = config.clone();
-    let audit = Arc::new(Mutex::new(audit_output));
     std::thread::spawn(move || {
         if let Err(e) = serve(&config, &socket_path, &audit, remediation.as_ref()) {
             eprintln!("error: ipc listener failed: {e}");

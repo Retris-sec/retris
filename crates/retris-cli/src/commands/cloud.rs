@@ -11,7 +11,8 @@ use retris_core::cloud::transport::{
 };
 use retris_core::cloud::{
     compute_state_hash, encode_ingest_batch, load_credentials, load_policy_state,
-    render_policy_state_json, render_status_json, render_status_text, rollback_local_policy,
+    load_remote_ops_state, render_policy_state_json, render_remote_ops_status_json,
+    render_remote_ops_status_text, render_status_json, render_status_text, rollback_local_policy,
     save_credentials, sign_request_hmac, validate_uuid, CloudCredentials, HostHeartbeat,
     IngestBatch, PolicyState, PostureSummary, CLOUD_SCHEMA_VERSION,
 };
@@ -62,12 +63,16 @@ pub enum CloudArgs {
         state_dir: Option<PathBuf>,
         format: CloudFormat,
     },
+    RemoteOpsStatus {
+        state_dir: Option<PathBuf>,
+        format: CloudFormat,
+    },
 }
 
 pub fn parse_cloud_args(args: &[String]) -> Result<CloudArgs> {
     let Some((sub, rest)) = args.split_first() else {
         return Err(Error::usage(
-            "cloud requires a subcommand (enroll|rotate-key|status|push-once|disable|policy-status|policy-rollback)",
+            "cloud requires a subcommand (enroll|rotate-key|status|push-once|disable|policy-status|policy-rollback|remote-ops-status)",
         ));
     };
 
@@ -86,6 +91,10 @@ pub fn parse_cloud_args(args: &[String]) -> Result<CloudArgs> {
         "policy-rollback" => {
             let (state_dir, format) = parse_state_dir_and_format(rest, "policy-rollback")?;
             Ok(CloudArgs::PolicyRollback { state_dir, format })
+        }
+        "remote-ops-status" => {
+            let (state_dir, format) = parse_state_dir_and_format(rest, "remote-ops-status")?;
+            Ok(CloudArgs::RemoteOpsStatus { state_dir, format })
         }
         _ => Err(Error::usage("unknown cloud subcommand")),
     }
@@ -394,6 +403,17 @@ pub fn run_cloud(args: &CloudArgs) -> Result<String> {
                 ts, state.active_revision, state.min_accepted_revision
             );
             Ok(format_policy_state(&state, format))
+        }
+        CloudArgs::RemoteOpsStatus { state_dir, format } => {
+            let dir = match state_dir {
+                Some(d) => d.clone(),
+                None => default_state_dir()?,
+            };
+            let state = load_remote_ops_state(&dir)?;
+            Ok(match format {
+                CloudFormat::Text => render_remote_ops_status_text(&state),
+                CloudFormat::Json => format!("{}\n", render_remote_ops_status_json(&state)),
+            })
         }
         CloudArgs::PushOnce {
             state_dir,
@@ -777,6 +797,50 @@ mod tests {
         .unwrap();
         assert!(rb_ok.contains("\"active_revision\":0"));
         assert!(rb_ok.contains("\"min_accepted_revision\":2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_ops_status_cli_offline_empty_populated_and_corrupt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("remote-ops-cli");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let dir_s = dir.to_string_lossy().into_owned();
+
+        let txt = run_cloud(
+            &parse_cloud_args(&[
+                "remote-ops-status".into(),
+                "--state-dir".into(),
+                dir_s.clone(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(txt.contains("record_count: 0"));
+
+        let js = run_cloud(
+            &parse_cloud_args(&[
+                "remote-ops-status".into(),
+                "--state-dir".into(),
+                dir_s.clone(),
+                "--format".into(),
+                "json".into(),
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(js.contains("\"record_count\":0"));
+
+        // Corrupt state must fail closed.
+        let st_path = dir.join("remote-ops.state");
+        fs::write(&st_path, b"{corrupt").unwrap();
+        fs::set_permissions(&st_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(run_cloud(
+            &parse_cloud_args(&["remote-ops-status".into(), "--state-dir".into(), dir_s]).unwrap()
+        )
+        .is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

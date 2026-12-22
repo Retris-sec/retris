@@ -176,6 +176,14 @@ pub fn is_block_present(nft_path: &Path, block: &BlockRequest) -> retris_core::R
     Ok(listed_contains(&els, block))
 }
 
+/// Checks via `nft list set` read-back whether `(source, protocol, port)` triple exists (ignoring timeout).
+pub fn is_triple_present(nft_path: &Path, block: &BlockRequest) -> retris_core::Result<bool> {
+    let out = run_nft(nft_path, &list_set_argv())
+        .map_err(|()| retris_core::Error::internal("nft exec failed"))?;
+    let els = parse_listed_elements(&out)?;
+    Ok(listed_contains_triple(&els, block))
+}
+
 /// Deletes `block` from the `nft` set (if present) and confirms removal via read-back.
 pub fn remove_block_and_confirm(nft_path: &Path, block: &BlockRequest) -> retris_core::Result<()> {
     let map_err = |()| retris_core::Error::internal("nft exec failed");

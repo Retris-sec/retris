@@ -10,6 +10,7 @@
 pub mod buffer;
 pub mod hmac;
 pub mod policy;
+pub mod remote_ops;
 pub mod schema;
 pub mod store;
 pub mod transport;
@@ -29,6 +30,21 @@ pub use policy::{
     MAX_POLICY_BUNDLE_BYTES, MAX_POLICY_SIGNING_KEYS, POLICY_FUTURE_SKEW_SECS,
     POLICY_SCHEMA_VERSION, POLICY_TTL_MAX_SECS,
 };
+pub use remote_ops::{
+    build_remote_op_signing_message, canonical_targets_json, canonical_targets_sha256,
+    claim_verified_remote_op, complete_claimed_remote_op, compute_remote_op_envelope_hash_sha256,
+    is_reserved_block_ipv4, is_safe_printable_text, is_valid_strict_evr, load_remote_ops_state,
+    lookup_rollback_target, mark_report_synced, parse_canonical_ipv4,
+    parse_strict_lowercase_hex_16, recover_interrupted_claims, render_remote_ops_status_json,
+    render_remote_ops_status_text, sanitize_remote_summary, snapshot_unsynced_reports,
+    snapshot_unsynced_reports_after, validate_remote_op_signing_public_keys,
+    verify_remote_op_envelope, ClaimOutcome, RemoteExecOutcome, RemoteOpLocalRecord,
+    RemoteOpPayloadV1, RemoteOpStatus, RemoteOpsState, RemotePatchTarget, SignedRemoteOpV1,
+    VerifiedRemoteOp, MAX_REMOTE_BLOCK_DURATION_SECS, MAX_REMOTE_OP_ENVELOPE_BYTES,
+    MAX_REMOTE_OP_RECORDS, MAX_REMOTE_OP_SIGNING_KEYS, MAX_REMOTE_OP_STATE_BYTES,
+    MIN_REMOTE_BLOCK_DURATION_SECS, REMOTE_OP_FUTURE_SKEW_SECS, REMOTE_OP_MAX_SUMMARY_CHARS,
+    REMOTE_OP_MAX_TTL_SECS, REMOTE_OP_SCHEMA_VERSION,
+};
 pub use schema::{
     compute_state_hash, encode_ingest_batch, validate_uuid, AlertSummary, HostHeartbeat,
     IngestBatch, PostureSummary, VulnSummary, CLOUD_SCHEMA_VERSION, MAX_INGEST_BYTES,
@@ -38,6 +54,6 @@ pub use store::{
     DEFAULT_CLOUD_SYNC_ENABLED,
 };
 pub use transport::{
-    generate_nonce_hex, invoke_curl_get, invoke_curl_post, read_os_release, read_uptime_secs,
-    CurlGetResponse, DEFAULT_CURL_PATH,
+    generate_nonce_hex, invoke_curl_get, invoke_curl_post, invoke_curl_post_bounded,
+    read_os_release, read_uptime_secs, CurlGetResponse, DEFAULT_CURL_PATH,
 };

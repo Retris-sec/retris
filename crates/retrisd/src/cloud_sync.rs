@@ -7,26 +7,44 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use retris_core::cloud::transport::{
-    generate_nonce_hex, invoke_curl_get, invoke_curl_post, read_os_release, read_uptime_secs,
-    DEFAULT_CURL_PATH,
+    generate_nonce_hex, invoke_curl_get, invoke_curl_post, invoke_curl_post_bounded,
+    read_os_release, read_uptime_secs, DEFAULT_CURL_PATH,
 };
 use retris_core::cloud::{
-    apply_verified_policy, compute_state_hash, encode_ingest_batch, load_credentials,
-    load_effective_policy, save_credentials, sign_request_hmac,
-    validate_policy_signing_public_keys, AlertSummary, BackoffState, EffectivePolicy,
-    HostHeartbeat, IngestBatch, PolicyApplyOutcome, PolicyPayloadV1, PostureSummary,
+    apply_verified_policy, claim_verified_remote_op, complete_claimed_remote_op,
+    compute_state_hash, encode_ingest_batch, load_credentials, load_effective_policy,
+    lookup_rollback_target, mark_report_synced, parse_strict_lowercase_uuid_v4,
+    recover_interrupted_claims, sanitize_remote_summary, save_credentials, sign_request_hmac,
+    snapshot_unsynced_reports_after, validate_policy_signing_public_keys,
+    validate_remote_op_signing_public_keys, verify_remote_op_envelope, AlertSummary, BackoffState,
+    ClaimOutcome, EffectivePolicy, HostHeartbeat, IngestBatch, PolicyApplyOutcome, PolicyPayloadV1,
+    PostureSummary, RemoteExecOutcome, RemoteOpLocalRecord, RemoteOpPayloadV1, RemoteOpStatus,
     SyncRingBuffer, CLOUD_SCHEMA_VERSION, MAX_RING_BATCHES, MAX_RING_BYTES,
 };
 use retris_core::vuln::sync::{format_rfc3339_utc, validate_source_url};
-use retris_core::{DaemonConfig, VERSION};
+use retris_core::{
+    BlockProtocol, BlockRequest, DaemonConfig, FirewallContext, JsonlContext, JsonlEvent,
+    PatchProposal, PatchTarget, VERSION,
+};
 
-const INGEST_PATH: &str = "/v1/ingest";
+use crate::remediation::{RemediationAuditSink, RemediationCoordinator};
+
+/// Thread-safe JSONL audit sink for cloud sync / remote-op lifecycle events (shared with IPC `Output`).
+pub trait CloudAuditSink: Send + Sync {
+    fn emit_jsonl(&self, event: &JsonlEvent) -> retris_core::Result<()>;
+    fn emit_raw_jsonl(&self, line: &str) -> retris_core::Result<()>;
+}
+
+const INGEST_PATH: &str = "/v1/ingest/batch";
 const POLICY_PULL_PATH: &str = "/v1/agent/policy";
+const REMOTE_OP_PULL_PATH: &str = "/v1/agent/remote-ops";
+const REMOTE_OP_POLL_INTERVAL_SECS: u64 = 60;
+const REMOTE_OP_REPORT_RETRY_PER_TICK: usize = 2;
 const SNAPSHOT_CHANNEL_CAP: usize = 4;
 const MAX_DRAIN_PER_TICK: usize = 32;
 
@@ -41,6 +59,8 @@ pub struct CloudSyncConfig {
     pub allow_localhost: bool,
     pub allow_remote_policy: bool,
     pub policy_signing_public_keys: Vec<String>,
+    pub allow_remote_approval: bool,
+    pub remote_op_signing_public_keys: Vec<String>,
 }
 
 impl From<&DaemonConfig> for CloudSyncConfig {
@@ -58,6 +78,8 @@ impl From<&DaemonConfig> for CloudSyncConfig {
             allow_localhost: cfg.cloud_sync_allow_localhost,
             allow_remote_policy: cfg.allow_remote_policy,
             policy_signing_public_keys: cfg.policy_signing_public_keys.clone(),
+            allow_remote_approval: cfg.allow_remote_approval,
+            remote_op_signing_public_keys: cfg.remote_op_signing_public_keys.clone(),
         }
     }
 }
@@ -171,6 +193,7 @@ pub struct CloudSyncWorker {
     last_expired_revision: Option<u64>,
     last_unchanged_revision: Option<u64>,
     last_rejected_reason: Option<String>,
+    last_retried_report_op_id: Option<String>,
 }
 
 impl CloudSyncWorker {
@@ -201,6 +224,7 @@ impl CloudSyncWorker {
             last_expired_revision: None,
             last_unchanged_revision: None,
             last_rejected_reason: None,
+            last_retried_report_op_id: None,
         }
     }
 
@@ -241,6 +265,582 @@ impl CloudSyncWorker {
             "{{\"timestamp\":\"{}\",\"event_type\":\"{event_type}\",{detail_json}}}",
             escape_json_str(&ts)
         );
+    }
+
+    fn emit_remote_op_event(
+        audit: Option<&Arc<dyn CloudAuditSink>>,
+        now_unix: u64,
+        event_type: &str,
+        operation_id: Option<&str>,
+        summary: &str,
+    ) {
+        let ts = format_rfc3339_utc(i64::try_from(now_unix).unwrap_or(0))
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        let clean_summary = sanitize_remote_summary(summary);
+        let line = serde_json::json!({
+            "timestamp": ts,
+            "event_type": event_type,
+            "operation_id": operation_id,
+            "summary": clean_summary,
+        })
+        .to_string();
+        if let Some(sink) = audit {
+            let _ = sink.emit_raw_jsonl(&line);
+            return;
+        }
+        eprintln!("{line}");
+    }
+
+    /// Startup crash recovery for interrupted `claimed` records (never re-executes).
+    pub fn recover_remote_ops_on_startup(
+        &self,
+        now_unix: u64,
+        audit: Option<&Arc<dyn CloudAuditSink>>,
+    ) {
+        if !self.config.allow_remote_approval {
+            return;
+        }
+        let Some(state_dir) = self.config.state_dir.as_deref() else {
+            return;
+        };
+        let now_i64 = i64::try_from(now_unix).unwrap_or(0);
+        match recover_interrupted_claims(state_dir, now_i64) {
+            Ok(recovered) => {
+                for r in recovered {
+                    Self::emit_remote_op_event(
+                        audit,
+                        now_unix,
+                        "remote_op_failed",
+                        Some(&r.operation_id),
+                        &r.summary,
+                    );
+                }
+            }
+            Err(e) => {
+                Self::emit_remote_op_event(
+                    audit,
+                    now_unix,
+                    "remote_op_rejected",
+                    None,
+                    e.message(),
+                );
+            }
+        }
+    }
+
+    fn post_remote_op_report(
+        &mut self,
+        state_dir: &std::path::Path,
+        creds: &mut retris_core::cloud::CloudCredentials,
+        base_url: &str,
+        rec: &RemoteOpLocalRecord,
+        now_unix: u64,
+    ) -> bool {
+        if parse_strict_lowercase_uuid_v4(&rec.operation_id).is_err() {
+            return false;
+        }
+        let report_path = format!("/v1/agent/remote-ops/{}/report", rec.operation_id);
+        let mut body_obj = serde_json::json!({
+            "envelope_hash_sha256": rec.envelope_hash_sha256,
+            "status": rec.status.as_str(),
+            "rollback_triggered": rec.rollback_triggered,
+            "reboot_required": rec.reboot_required,
+            "summary": sanitize_remote_summary(&rec.summary),
+        });
+        if let Some(id) = rec.local_remediation_id {
+            if let Some(map) = body_obj.as_object_mut() {
+                map.insert("local_remediation_id".to_string(), serde_json::json!(id));
+            }
+        }
+        let Ok(raw_body) = serde_json::to_vec(&body_obj) else {
+            return false;
+        };
+        let Ok(nonce) = generate_nonce_hex() else {
+            return false;
+        };
+        let Ok(sig) = sign_request_hmac(
+            &creds.secret_hex,
+            "POST",
+            &report_path,
+            now_unix,
+            &nonce,
+            &raw_body,
+        ) else {
+            return false;
+        };
+        let endpoint = format!("{}{}", base_url.trim_end_matches('/'), report_path);
+        match invoke_curl_post_bounded(
+            &self.config.curl_path,
+            &endpoint,
+            self.effective_sync_timeout_secs,
+            &creds.host_id,
+            now_unix,
+            &nonce,
+            &sig,
+            &raw_body,
+        ) {
+            Ok(resp) if resp.status == 200 || resp.status == 409 => {
+                mark_report_synced(state_dir, &rec.operation_id).is_ok()
+            }
+            Ok(resp) if resp.status == 401 || resp.status == 403 => {
+                self.backoff.record_revoked();
+                creds.revoked = true;
+                let _ = save_credentials(state_dir, creds);
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn execute_remote_op_payload(
+        state_dir: &std::path::Path,
+        proc_root: &std::path::Path,
+        payload: &RemoteOpPayloadV1,
+        now_unix: u64,
+        remediation: Option<&Arc<Mutex<RemediationCoordinator>>>,
+        audit: Option<&Arc<dyn CloudAuditSink>>,
+    ) -> RemoteExecOutcome {
+        let Some(coord_lock) = remediation else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "remediation coordinator disabled".to_string(),
+            };
+        };
+
+        // Resolve local rollback mapping BEFORE locking RemediationCoordinator (never hold remote-ops.state.lock over execution).
+        let rollback_target = if let RemoteOpPayloadV1::PackagePatchRollback {
+            target_operation_id,
+        } = payload
+        {
+            match lookup_rollback_target(state_dir, target_operation_id) {
+                Ok(Some(pair)) => Some(pair),
+                Ok(None) => {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::RejectedByAgent,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "target_operation_id not found locally or not eligible"
+                            .to_string(),
+                    };
+                }
+                Err(_) => {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::Failed,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "failed reading local remote-ops state".to_string(),
+                    };
+                }
+            }
+        } else {
+            None
+        };
+
+        // Lock order: RemediationCoordinator -> Output (matches ipc.rs).
+        let Ok(mut coord) = coord_lock.lock() else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "remediation lock poisoned".to_string(),
+            };
+        };
+        let mut sink = CloudRemedAudit { audit, now_unix };
+        let reason = "remote approved operation";
+
+        match payload {
+            RemoteOpPayloadV1::TemporaryFirewallBlock {
+                source,
+                protocol,
+                port,
+                duration_secs,
+            } => {
+                let Ok(ip) = retris_core::cloud::parse_canonical_ipv4(source) else {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::RejectedByAgent,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "invalid source IPv4".to_string(),
+                    };
+                };
+                let Ok(proto) = BlockProtocol::parse(protocol) else {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::RejectedByAgent,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "invalid protocol".to_string(),
+                    };
+                };
+                let block = BlockRequest {
+                    source: ip,
+                    protocol: proto,
+                    port: *port,
+                    duration_secs: u64::from(*duration_secs),
+                };
+                coord.execute_remote_firewall_block(block, reason, proc_root, now_unix, &mut sink)
+            }
+            RemoteOpPayloadV1::FirewallUnblock {
+                source,
+                protocol,
+                port,
+            } => {
+                let Ok(ip) = retris_core::cloud::parse_canonical_ipv4(source) else {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::RejectedByAgent,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "invalid source IPv4".to_string(),
+                    };
+                };
+                let Ok(proto) = BlockProtocol::parse(protocol) else {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::RejectedByAgent,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "invalid protocol".to_string(),
+                    };
+                };
+                let block = BlockRequest {
+                    source: ip,
+                    protocol: proto,
+                    port: *port,
+                    duration_secs: retris_core::MIN_BLOCK_DURATION_SECS,
+                };
+                coord.execute_remote_firewall_unblock(block, reason, proc_root, now_unix, &mut sink)
+            }
+            RemoteOpPayloadV1::PackagePatch {
+                targets,
+                exposure_correlated,
+            } => {
+                let patch_targets: Vec<PatchTarget> = targets
+                    .iter()
+                    .map(|t| PatchTarget {
+                        name: t.name.clone(),
+                        fixed_evr: t.fixed_evr.clone(),
+                    })
+                    .collect();
+                let Ok(proposal) = PatchProposal::new(patch_targets, *exposure_correlated) else {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::RejectedByAgent,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "invalid patch proposal".to_string(),
+                    };
+                };
+                coord.execute_remote_package_patch(proposal, reason, now_unix, &mut sink)
+            }
+            RemoteOpPayloadV1::PackagePatchRollback { .. } => {
+                let Some((local_id, expected_digest)) = rollback_target else {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::RejectedByAgent,
+                        local_remediation_id: None,
+                        rollback_triggered: false,
+                        reboot_required: false,
+                        summary: "rollback target unavailable".to_string(),
+                    };
+                };
+                coord.execute_remote_patch_rollback(
+                    local_id,
+                    &expected_digest,
+                    reason,
+                    now_unix,
+                    &mut sink,
+                )
+            }
+        }
+    }
+
+    /// Execute one T3/T4 remote-op poll tick (independent `60s` cadence, spec §7 steps 1–9).
+    /// When `allow_remote_approval == false`, returns immediately with zero HTTP calls.
+    pub fn remote_ops_tick(
+        &mut self,
+        now_unix: u64,
+        proc_root: &std::path::Path,
+        remediation: Option<&Arc<Mutex<RemediationCoordinator>>>,
+        audit: Option<&Arc<dyn CloudAuditSink>>,
+    ) {
+        self.remote_ops_tick_with_clock(|| now_unix, proc_root, remediation, audit);
+    }
+
+    /// Variant accepting a live wall-clock closure so long-running `package_patch` /
+    /// `package_patch_rollback` (`HELPER_TIMEOUT = 900s`) sign post-execution reports and
+    /// subsequent requests with a fresh timestamp (avoids `401 timestamp_skew` auto-revocation).
+    pub fn remote_ops_tick_with_clock<F>(
+        &mut self,
+        now_fn: F,
+        proc_root: &std::path::Path,
+        remediation: Option<&Arc<Mutex<RemediationCoordinator>>>,
+        audit: Option<&Arc<dyn CloudAuditSink>>,
+    ) where
+        F: Fn() -> u64,
+    {
+        if !self.config.allow_remote_approval || self.backoff.is_revoked() {
+            return;
+        }
+        let Some(state_dir) = self.config.state_dir.clone() else {
+            return;
+        };
+        let now_unix = now_fn();
+
+        // Step 1: Validate pinned keys (and disjointness from T2 keys).
+        let Ok(pinned_keys) =
+            validate_remote_op_signing_public_keys(&self.config.remote_op_signing_public_keys)
+        else {
+            Self::emit_remote_op_event(
+                audit,
+                now_unix,
+                "remote_op_rejected",
+                None,
+                "invalid_remote_op_signing_public_keys",
+            );
+            return;
+        };
+        let overlaps_t2 = self.config.remote_op_signing_public_keys.iter().any(|ro| {
+            self.config
+                .policy_signing_public_keys
+                .iter()
+                .any(|t2| ro.trim().eq_ignore_ascii_case(t2.trim()))
+        });
+        if overlaps_t2 {
+            Self::emit_remote_op_event(
+                audit,
+                now_unix,
+                "remote_op_rejected",
+                None,
+                "remote_op_key_overlaps_policy_key",
+            );
+            return;
+        }
+
+        let Ok(Some(mut creds)) = load_credentials(&state_dir) else {
+            return;
+        };
+        if creds.revoked || !creds.enabled {
+            return;
+        }
+        let Ok(base_url) = validate_source_url(&creds.api_base_url, self.config.allow_localhost)
+        else {
+            return;
+        };
+
+        // Step 2: Retry up to 2 unsynced reports round-robin (lock NOT held over HTTP).
+        if let Ok(pending) = snapshot_unsynced_reports_after(
+            &state_dir,
+            REMOTE_OP_REPORT_RETRY_PER_TICK,
+            self.last_retried_report_op_id.as_deref(),
+        ) {
+            if let Some(last) = pending.last() {
+                self.last_retried_report_op_id = Some(last.operation_id.clone());
+            } else {
+                self.last_retried_report_op_id = None;
+            }
+            for rec in &pending {
+                let report_now = now_fn();
+                let _ =
+                    self.post_remote_op_report(&state_dir, &mut creds, &base_url, rec, report_now);
+                if self.backoff.is_revoked() {
+                    return;
+                }
+            }
+        }
+
+        // Step 3: Pull GET /v1/agent/remote-ops with fresh timestamp.
+        let pull_now = now_fn();
+        let pull_now_i64 = i64::try_from(pull_now).unwrap_or(0);
+        let Ok(nonce) = generate_nonce_hex() else {
+            return;
+        };
+        let Ok(sig) = sign_request_hmac(
+            &creds.secret_hex,
+            "GET",
+            REMOTE_OP_PULL_PATH,
+            pull_now,
+            &nonce,
+            b"",
+        ) else {
+            return;
+        };
+        let endpoint = format!("{}{}", base_url.trim_end_matches('/'), REMOTE_OP_PULL_PATH);
+        let resp = match invoke_curl_get(
+            &self.config.curl_path,
+            &endpoint,
+            self.effective_sync_timeout_secs,
+            &creds.host_id,
+            pull_now,
+            &nonce,
+            &sig,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                Self::emit_remote_op_event(
+                    audit,
+                    now_fn(),
+                    "remote_op_rejected",
+                    None,
+                    e.message(),
+                );
+                return;
+            }
+        };
+
+        if resp.status == 204 {
+            return;
+        }
+        if resp.status == 401 || resp.status == 403 {
+            self.backoff.record_revoked();
+            creds.revoked = true;
+            let _ = save_credentials(&state_dir, &creds);
+            return;
+        }
+        if resp.status != 200 {
+            Self::emit_remote_op_event(
+                audit,
+                now_fn(),
+                "remote_op_rejected",
+                None,
+                &format!("http_{}", resp.status),
+            );
+            return;
+        }
+
+        // Step 4: Strict verification before lock/write.
+        let verified =
+            match verify_remote_op_envelope(&resp.body, &creds.host_id, &pinned_keys, pull_now_i64)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    Self::emit_remote_op_event(
+                        audit,
+                        now_fn(),
+                        "remote_op_rejected",
+                        None,
+                        e.message(),
+                    );
+                    return;
+                }
+            };
+
+        // Steps 5–8: Lock, cross-store tenant pin, anti-replay, anti-eviction, write-ahead claim.
+        let claim_now = now_fn();
+        let claim = match claim_verified_remote_op(
+            &state_dir,
+            &verified,
+            i64::try_from(claim_now).unwrap_or(0),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                Self::emit_remote_op_event(
+                    audit,
+                    claim_now,
+                    "remote_op_rejected",
+                    Some(&verified.envelope.operation_id),
+                    e.message(),
+                );
+                return;
+            }
+        };
+        match claim {
+            ClaimOutcome::Rejected(reason) => {
+                Self::emit_remote_op_event(
+                    audit,
+                    claim_now,
+                    "remote_op_rejected",
+                    Some(&verified.envelope.operation_id),
+                    reason,
+                );
+                return;
+            }
+            ClaimOutcome::PendingReportRetry(rec) => {
+                let _ =
+                    self.post_remote_op_report(&state_dir, &mut creds, &base_url, &rec, now_fn());
+                return;
+            }
+            ClaimOutcome::Claimed(_) => {
+                Self::emit_remote_op_event(
+                    audit,
+                    claim_now,
+                    "remote_op_claimed",
+                    Some(&verified.envelope.operation_id),
+                    verified.envelope.payload.op_type_str(),
+                );
+            }
+        }
+
+        // Step 9: Execute typed op (lock NOT held on remote-ops.state.lock), then sample FRESH
+        // timestamp for persistence, JSONL audit, and HMAC report signing.
+        let outcome = Self::execute_remote_op_payload(
+            &state_dir,
+            proc_root,
+            &verified.envelope.payload,
+            claim_now,
+            remediation,
+            audit,
+        );
+        let post_now = now_fn();
+        let post_now_i64 = i64::try_from(post_now).unwrap_or(0);
+        let completed = match complete_claimed_remote_op(
+            &state_dir,
+            &verified.envelope.operation_id,
+            &outcome,
+            post_now_i64,
+        ) {
+            Ok(rec) => rec,
+            Err(e) => {
+                Self::emit_remote_op_event(
+                    audit,
+                    post_now,
+                    "remote_op_failed",
+                    Some(&verified.envelope.operation_id),
+                    e.message(),
+                );
+                return;
+            }
+        };
+
+        if matches!(
+            completed.status,
+            RemoteOpStatus::Verified
+                | RemoteOpStatus::RolledBack
+                | RemoteOpStatus::RollbackFailed
+                | RemoteOpStatus::Failed
+        ) {
+            Self::emit_remote_op_event(
+                audit,
+                post_now,
+                "remote_op_executed",
+                Some(&completed.operation_id),
+                completed.op_type.as_str(),
+            );
+        }
+
+        let event_type = match completed.status {
+            RemoteOpStatus::Verified => "remote_op_verified",
+            RemoteOpStatus::RolledBack => "remote_op_rolled_back",
+            RemoteOpStatus::RollbackFailed => "remote_op_rollback_failed",
+            RemoteOpStatus::PrecheckFailed => "remote_op_precheck_failed",
+            RemoteOpStatus::RejectedByAgent => "remote_op_rejected",
+            RemoteOpStatus::Failed | RemoteOpStatus::Claimed => "remote_op_failed",
+        };
+        Self::emit_remote_op_event(
+            audit,
+            post_now,
+            event_type,
+            Some(&completed.operation_id),
+            &completed.summary,
+        );
+
+        let _ = self.post_remote_op_report(&state_dir, &mut creds, &base_url, &completed, now_fn());
     }
 
     /// Reload Class A `policy.state` (picking up offline rollbacks & active expiry),
@@ -611,6 +1211,56 @@ impl CloudSyncWorker {
     }
 }
 
+struct CloudRemedAudit<'a> {
+    audit: Option<&'a Arc<dyn CloudAuditSink>>,
+    now_unix: u64,
+}
+
+impl RemediationAuditSink for CloudRemedAudit<'_> {
+    fn emit_remediation(
+        &mut self,
+        event_type: &str,
+        actor_uid: Option<u32>,
+        remediation_id: u64,
+        block: Option<&BlockRequest>,
+        summary: &str,
+    ) -> retris_core::Result<()> {
+        let _ = summary;
+        let Some(sink) = self.audit else {
+            return Ok(());
+        };
+        let fw = block.map(|b| FirewallContext {
+            actor_uid,
+            source: b.source.to_string(),
+            protocol: b.protocol.name().to_string(),
+            port: b.port,
+            duration_secs: b.duration_secs,
+        });
+        let ev = JsonlEvent {
+            timestamp: format_rfc3339_utc(i64::try_from(self.now_unix).unwrap_or(0))
+                .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
+            event_type: event_type.to_string(),
+            rule_id: Some(format!("remediation_id={remediation_id}")),
+            severity: None,
+            summary: None,
+            firewall: fw,
+            context: JsonlContext {
+                protocol: String::new(),
+                local_addr: String::new(),
+                local_port: 0,
+                remote_addr: String::new(),
+                remote_port: 0,
+                pid: None,
+                comm: None,
+                inode: 0,
+                exposure_class: String::new(),
+                is_listen: false,
+            },
+        };
+        sink.emit_jsonl(&ev)
+    }
+}
+
 /// Non-blocking handle to the background `retrisd` cloud auto-sync thread.
 pub struct CloudSyncHandle {
     tx: SyncSender<CloudSyncSnapshot>,
@@ -624,6 +1274,9 @@ impl CloudSyncHandle {
         config: &DaemonConfig,
         shutdown: Arc<AtomicBool>,
         scan_interval_secs: Arc<AtomicU64>,
+        remediation: Option<Arc<Mutex<RemediationCoordinator>>>,
+        audit: Option<Arc<dyn CloudAuditSink>>,
+        proc_root: PathBuf,
     ) -> Option<Self> {
         if !config.cloud_sync_enabled {
             return None;
@@ -639,8 +1292,12 @@ impl CloudSyncHandle {
                     scan_interval_secs,
                     base_scan,
                 );
+                // Startup crash recovery once before first remote-op pull tick.
+                worker.recover_remote_ops_on_startup(unix_now(), audit.as_ref());
+
                 let mut latest: Option<CloudSyncSnapshot> = None;
                 let mut next_sync_at = unix_now();
+                let mut next_remote_op_at = unix_now();
 
                 loop {
                     if shutdown.load(Ordering::SeqCst) || worker.is_revoked() {
@@ -675,6 +1332,17 @@ impl CloudSyncHandle {
                         } else {
                             next_sync_at = now.saturating_add(5);
                         }
+                    }
+
+                    // Independent 60s remote-op poll cadence (unaffected by T2 cloud_sync_interval_secs or latest snapshot).
+                    if worker.config.allow_remote_approval && now >= next_remote_op_at {
+                        worker.remote_ops_tick_with_clock(
+                            unix_now,
+                            &proc_root,
+                            remediation.as_ref(),
+                            audit.as_ref(),
+                        );
+                        next_remote_op_at = unix_now().saturating_add(REMOTE_OP_POLL_INTERVAL_SECS);
                     }
 
                     thread::sleep(Duration::from_millis(500));
@@ -788,6 +1456,8 @@ mod tests {
             allow_localhost: true,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         };
         let mut worker = CloudSyncWorker::new(cfg);
         assert_eq!(
@@ -822,10 +1492,20 @@ mod tests {
             cloud_sync_allow_localhost: false,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         };
         let shutdown = Arc::new(AtomicBool::new(false));
         let scan_interval = Arc::new(AtomicU64::new(30));
-        assert!(CloudSyncHandle::start(&daemon_cfg, shutdown, scan_interval).is_none());
+        assert!(CloudSyncHandle::start(
+            &daemon_cfg,
+            shutdown,
+            scan_interval,
+            None,
+            None,
+            PathBuf::from("/proc"),
+        )
+        .is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -852,6 +1532,8 @@ mod tests {
             allow_localhost: true,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         });
         let snap = sample_snapshot(2);
         let out1 = worker.sync_tick(&snap, 1_700_000_000);
@@ -903,6 +1585,8 @@ mod tests {
             allow_localhost: true,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         });
 
         let d1 = worker.sync_tick(&sample_snapshot(1), 1_700_000_000);
@@ -951,6 +1635,8 @@ mod tests {
             allow_localhost: true,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         });
         let out = worker.sync_tick(&sample_snapshot(1), 1_700_000_000);
         assert_eq!(out, CloudSyncOutcome::Revoked { http_status: 401 });
@@ -1007,6 +1693,8 @@ mod tests {
                 allow_localhost: true,
                 allow_remote_policy: true,
                 policy_signing_public_keys: vec![GOLDEN_PUB.to_string()],
+                allow_remote_approval: false,
+                remote_op_signing_public_keys: Vec::new(),
             },
             scan_atomic.clone(),
             30,
@@ -1059,6 +1747,66 @@ mod tests {
         );
         assert_eq!(res_63.expect_err("exit 63").message(), "bundle_too_large");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ingest_path_is_batch_and_matches_hmac_signature() {
+        assert_eq!(INGEST_PATH, "/v1/ingest/batch");
+        let dir = temp_dir("ingest-path");
+        enroll_dir(&dir);
+        let args_log = dir.join("args.txt");
+        let body_log = dir.join("body.json");
+        let stub = write_stub_curl(
+            &dir,
+            "curl-capture.sh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nprintf '200\\n'",
+                args_log.display(),
+                body_log.display()
+            ),
+        );
+        let mut worker = CloudSyncWorker::new(CloudSyncConfig {
+            enabled: true,
+            state_dir: Some(dir.clone()),
+            interval_secs: 300,
+            curl_path: stub,
+            timeout_secs: 15,
+            allow_localhost: true,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
+        });
+        let out = worker.sync_tick(&sample_snapshot(1), 1_700_000_000);
+        assert!(matches!(
+            out,
+            CloudSyncOutcome::Synced {
+                http_status: 200,
+                ..
+            }
+        ));
+        let args = fs::read_to_string(&args_log).unwrap();
+        assert!(args.contains("/v1/ingest/batch"));
+        let sig = args
+            .lines()
+            .find_map(|l| l.strip_prefix("X-Retris-Signature: "))
+            .expect("sig header");
+        let nonce = args
+            .lines()
+            .find_map(|l| l.strip_prefix("X-Retris-Nonce: "))
+            .expect("nonce header");
+        let raw_body = fs::read(&body_log).unwrap();
+        let expected_sig = sign_request_hmac(
+            TEST_SECRET,
+            "POST",
+            "/v1/ingest/batch",
+            1_700_000_000,
+            nonce,
+            &raw_body,
+        )
+        .unwrap();
+        assert_eq!(sig, expected_sig);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -25,7 +25,7 @@ use retris_core::{
     BlockRequest, ConnectionEntry, ConnectionTracker, DaemonConfig, Delta, Error, FirewallContext,
     JsonlContext, JsonlEvent, PolicyEngine, Result, ScanResult, ScanSummary, MAX_SCAN_OUTPUT_BYTES,
 };
-use retrisd::cloud_sync::{CloudSyncHandle, CloudSyncSnapshot};
+use retrisd::cloud_sync::{CloudAuditSink, CloudSyncHandle, CloudSyncSnapshot};
 use retrisd::remediation::{RemediationAuditSink, RemediationCoordinator};
 use retrisd::ssh_journal::{
     AuditSink, PollOutcome, SshJournalConfig, SshJournalMonitor, PROD_JOURNALCTL_PATH,
@@ -70,6 +70,7 @@ fn run(args: &[String]) -> Result<()> {
     };
 
     let mut output = output;
+    let shared_audit = Arc::new(std::sync::Mutex::new(output.clone_shared()?));
     let remediation = if config.remediation_enabled || config.patch_remediation_enabled {
         let now = retris_core::current_timestamp_pub();
         let coord = RemediationCoordinator::open(config.clone(), now);
@@ -94,23 +95,25 @@ fn run(args: &[String]) -> Result<()> {
     // deployment needs no socket and no privilege). The scan
     // loop below never calls into the IPC thread (AC3).
     if let Some(ref socket_path) = config.ipc_socket_path {
-        let audit_output = output.clone_shared()?;
         ipc::spawn(
             &config,
             socket_path.clone(),
-            audit_output,
+            shared_audit.clone(),
             remediation.clone(),
         );
     }
 
-    // Run daemon loop with signal handling
+    // Run daemon loop with signal handling.
+    // Pass unfiltered remediation.as_ref() so CloudSyncHandle supports patch-only hosts;
+    // run_daemon_loop keeps scan-loop proposals/verify gated on config.remediation_enabled.
     let mut ssh_monitor = build_ssh_monitor(&config)?;
     let result = run_daemon_loop(
         &config,
         &engine,
         &mut output,
+        shared_audit,
         &mut ssh_monitor,
-        remediation.as_ref().filter(|_| config.remediation_enabled),
+        remediation.as_ref(),
     );
     flush_output(&mut output);
 
@@ -328,11 +331,32 @@ impl RemediationAuditSink for LoopRemedAudit<'_> {
     }
 }
 
+struct SharedOutputAudit(Arc<std::sync::Mutex<Output>>);
+
+impl CloudAuditSink for SharedOutputAudit {
+    fn emit_jsonl(&self, event: &JsonlEvent) -> Result<()> {
+        let mut out = self
+            .0
+            .lock()
+            .map_err(|_| Error::internal("audit lock poisoned"))?;
+        emit_audit(&mut out, event)
+    }
+
+    fn emit_raw_jsonl(&self, line: &str) -> Result<()> {
+        let mut out = self
+            .0
+            .lock()
+            .map_err(|_| Error::internal("audit lock poisoned"))?;
+        write_event(&mut out, line)
+    }
+}
+
 /// Daemon loop with periodic scanning and signal handling.
 fn run_daemon_loop(
     config: &DaemonConfig,
     engine: &PolicyEngine,
     output: &mut Output,
+    shared_audit: Arc<std::sync::Mutex<Output>>,
     ssh_monitor: &mut Option<SshJournalMonitor>,
     remediation: Option<&Arc<std::sync::Mutex<RemediationCoordinator>>>,
 ) -> Result<()> {
@@ -366,9 +390,17 @@ fn run_daemon_loop(
     let mut batch_buf: Vec<u8> = Vec::new();
     let mut line_buf: Vec<u8> = Vec::new();
     let base_interval = poll_interval(config);
+    let scan_remediation = remediation.filter(|_| config.remediation_enabled);
     let scan_interval_secs = Arc::new(std::sync::atomic::AtomicU64::new(config.scan_interval_secs));
-    let cloud_sync_handle =
-        CloudSyncHandle::start(config, shutdown.clone(), scan_interval_secs.clone());
+    let cloud_audit: Arc<dyn CloudAuditSink> = Arc::new(SharedOutputAudit(shared_audit));
+    let cloud_sync_handle = CloudSyncHandle::start(
+        config,
+        shutdown.clone(),
+        scan_interval_secs.clone(),
+        remediation.cloned(),
+        Some(cloud_audit),
+        source_root(),
+    );
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -413,7 +445,7 @@ fn run_daemon_loop(
                         }
                     }
 
-                    if !truncated || remediation.is_some() {
+                    if !truncated || scan_remediation.is_some() {
                         for group in [
                             engine.evaluate_subset(&opened_idx, &delta.opened),
                             engine.evaluate_subset(&counting_idx, &scan_result.connections),
@@ -435,7 +467,7 @@ fn run_daemon_loop(
                                             policy_alerts.push((rid, sev));
                                         }
                                     }
-                                    if remediation.is_some() {
+                                    if scan_remediation.is_some() {
                                         if let Some(input) = extract_remed_input(&ev) {
                                             remed_inputs.push(input);
                                         }
@@ -457,7 +489,7 @@ fn run_daemon_loop(
                     if let Some(ref handle) = cloud_sync_handle {
                         let snapshot = build_cloud_sync_snapshot(
                             &scan_result,
-                            remediation,
+                            scan_remediation,
                             &policy_alerts,
                             &retris_core::iso8601_pub(now),
                         );
@@ -495,7 +527,7 @@ fn run_daemon_loop(
 
         // TASK-015: propose pending_approval remediations from policy_match
         // events (never executes nft automatically) + Stage 2 async verify.
-        if let Some(coord_lock) = remediation {
+        if let Some(coord_lock) = scan_remediation {
             if let Ok(mut coord) = coord_lock.try_lock() {
                 let now = retris_core::current_timestamp_pub();
                 let root = source_root();
