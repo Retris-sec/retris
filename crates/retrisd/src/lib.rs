@@ -16,8 +16,8 @@ pub mod ssh_journal_events;
 pub mod ssh_journal_parser;
 
 pub use cloud_sync::{
-    format_cloud_sync_event_jsonl, CloudSyncConfig, CloudSyncHandle, CloudSyncOutcome,
-    CloudSyncSnapshot, CloudSyncWorker,
+    format_cloud_sync_event_jsonl, CloudAuditSink, CloudSyncConfig, CloudSyncHandle,
+    CloudSyncOutcome, CloudSyncSnapshot, CloudSyncWorker,
 };
 pub use cursor_store::{CursorLoad, CursorStore, CURSOR_FILE_MODE, CURSOR_MAX_BYTES};
 pub use ssh_journal::{

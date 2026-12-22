@@ -135,6 +135,12 @@ pub struct DaemonConfig {
     /// Out-of-band pinned lowercase 64-char hex Ed25519 verifying keys (1..=4 when enabled).
     #[serde(default)]
     pub policy_signing_public_keys: Vec<String>,
+    /// Opt-in pull-only signed T3/T4 remote approvals (TASK-040). Default false: zero remote-op pulls.
+    #[serde(default)]
+    pub allow_remote_approval: bool,
+    /// Out-of-band pinned lowercase 64-char hex Ed25519 verifying keys for T3/T4 (1..=4 when enabled; disjoint from T2).
+    #[serde(default)]
+    pub remote_op_signing_public_keys: Vec<String>,
 }
 
 fn default_scan_interval() -> u64 {
@@ -208,6 +214,38 @@ impl DaemonConfig {
                 ));
             }
             crate::cloud::validate_policy_signing_public_keys(&self.policy_signing_public_keys)?;
+        }
+        if self.allow_remote_approval {
+            if !self.cloud_sync_enabled {
+                return Err(Error::usage(
+                    "allow_remote_approval requires cloud_sync_enabled",
+                ));
+            }
+            if self
+                .cloud_sync_state_dir
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(Error::usage(
+                    "allow_remote_approval requires cloud_sync_state_dir",
+                ));
+            }
+            crate::cloud::validate_remote_op_signing_public_keys(
+                &self.remote_op_signing_public_keys,
+            )?;
+            // Case-insensitive disjointness check catches uppercase T2 duplicates even when allow_remote_policy is false.
+            for ro_key in &self.remote_op_signing_public_keys {
+                let ro_trimmed = ro_key.trim();
+                for pol_key in &self.policy_signing_public_keys {
+                    if ro_trimmed.eq_ignore_ascii_case(pol_key.trim()) {
+                        return Err(Error::usage(
+                            "remote_op_signing_public_keys must be disjoint from policy_signing_public_keys",
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1428,6 +1466,8 @@ mod tests {
             cloud_sync_allow_localhost: false,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         };
         assert!(config.validate().is_ok());
     }
@@ -1460,6 +1500,8 @@ mod tests {
             cloud_sync_allow_localhost: false,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1493,6 +1535,8 @@ mod tests {
             cloud_sync_allow_localhost: false,
             allow_remote_policy: false,
             policy_signing_public_keys: Vec::new(),
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         };
         let err = config.validate().unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
@@ -1527,6 +1571,8 @@ mod tests {
             cloud_sync_allow_localhost: false,
             allow_remote_policy: true,
             policy_signing_public_keys: vec![VALID_KEY.to_string()],
+            allow_remote_approval: false,
+            remote_op_signing_public_keys: Vec::new(),
         };
         assert!(base.validate().is_ok());
 
@@ -1549,6 +1595,67 @@ mod tests {
         let mut too_many = base.clone();
         too_many.policy_signing_public_keys = vec![VALID_KEY.to_string(); 5];
         assert!(too_many.validate().is_err());
+    }
+
+    #[test]
+    fn daemon_config_validates_allow_remote_approval_and_disjoint_keys() {
+        const T2_KEY: &str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+        const T4_KEY: &str = "0b47823e71095dd59be78ac271c576ef389f87b64561ab07cf9a4ebcd02d2041";
+        let base = DaemonConfig {
+            scan_interval_secs: 30,
+            rules_path: "/etc/retris/rules.yaml".to_string(),
+            output_path: None,
+            ipc_socket_path: None,
+            firewall_control_enabled: false,
+            nft_path: None,
+            ssh_journal_enabled: false,
+            journalctl_path: None,
+            ssh_cursor_path: None,
+            remediation_enabled: false,
+            remediation_state_path: None,
+            remediation_verify_window_secs: 30,
+            patch_remediation_enabled: false,
+            patch_state_path: None,
+            patch_helper_path: None,
+            patch_rpm_path: None,
+            patch_df_path: None,
+            cloud_sync_enabled: true,
+            cloud_sync_state_dir: Some("/var/lib/retris/cloud".to_string()),
+            cloud_sync_interval_secs: DEFAULT_CLOUD_SYNC_INTERVAL_SECS,
+            cloud_sync_curl_path: None,
+            cloud_sync_timeout_secs: DEFAULT_CLOUD_SYNC_TIMEOUT_SECS,
+            cloud_sync_allow_localhost: false,
+            allow_remote_policy: false,
+            policy_signing_public_keys: vec![T2_KEY.to_ascii_uppercase()],
+            allow_remote_approval: true,
+            remote_op_signing_public_keys: vec![T4_KEY.to_string()],
+        };
+        assert!(base.validate().is_ok());
+
+        // Case-insensitive overlap caught even when allow_remote_policy == false.
+        let mut overlap = base.clone();
+        overlap.remote_op_signing_public_keys = vec![T2_KEY.to_string()];
+        assert!(overlap.validate().is_err());
+
+        let mut no_sync = base.clone();
+        no_sync.cloud_sync_enabled = false;
+        assert!(no_sync.validate().is_err());
+
+        let mut blank_dir = base.clone();
+        blank_dir.cloud_sync_state_dir = Some("   ".to_string());
+        assert!(blank_dir.validate().is_err());
+
+        let mut empty_keys = base.clone();
+        empty_keys.remote_op_signing_public_keys.clear();
+        assert!(empty_keys.validate().is_err());
+
+        let mut upper_key = base.clone();
+        upper_key.remote_op_signing_public_keys = vec![T4_KEY.to_ascii_uppercase()];
+        assert!(upper_key.validate().is_err());
+
+        let mut five_keys = base.clone();
+        five_keys.remote_op_signing_public_keys = vec![T4_KEY.to_string(); 5];
+        assert!(five_keys.validate().is_err());
     }
 
     #[test]

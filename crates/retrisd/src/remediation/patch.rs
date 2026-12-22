@@ -669,7 +669,7 @@ impl PatchCoordinator {
     fn fail_record(
         &mut self,
         id: u64,
-        actor: u32,
+        actor: Option<u32>,
         now: u64,
         why: &str,
         audit: &mut dyn RemediationAuditSink,
@@ -680,7 +680,7 @@ impl PatchCoordinator {
             r.reason = sanitise_summary(why, MAX_SUMMARY_CHARS);
             r.updated_at = now;
         }
-        let _ = audit.emit_remediation("patch_failed", Some(actor), id, None, why);
+        let _ = audit.emit_remediation("patch_failed", actor, id, None, why);
         let _ = self.persist(now);
     }
 
@@ -753,7 +753,7 @@ impl PatchCoordinator {
             _ => None,
         };
         let Some(tx) = tx else {
-            self.fail_record(id, actor, now, "dnf5 upgrade failed", audit);
+            self.fail_record(id, Some(actor), now, "dnf5 upgrade failed", audit);
             return denied(rid, ACK_FAILED);
         };
         if let Some(i) = self.find(id) {
@@ -786,7 +786,7 @@ impl PatchCoordinator {
             }
             Err(why) => {
                 // tx_id retained so the operator may explicitly roll back.
-                self.fail_record(id, actor, now, why, audit);
+                self.fail_record(id, Some(actor), now, why, audit);
                 denied(rid, ACK_FAILED)
             }
         }
@@ -868,6 +868,397 @@ impl PatchCoordinator {
             );
             let _ = self.persist(now);
             denied(rid, ACK_FAILED)
+        }
+    }
+
+    /// Typed T4 remote `package_patch` execution (TASK-040).
+    /// Enforces `patch_remediation_enabled`, `!corrupt_on_load`, never leaves orphaned
+    /// `PendingApproval` on precheck failure, retains `tx_id` on post-upgrade verify failure,
+    /// and never triggers automatic reboot (`SR-FAIL-3`).
+    pub fn execute_remote_patch(
+        &mut self,
+        proposal: PatchProposal,
+        reason: &str,
+        now: u64,
+        audit: &mut dyn RemediationAuditSink,
+    ) -> retris_core::cloud::RemoteExecOutcome {
+        use retris_core::cloud::{RemoteExecOutcome, RemoteOpStatus};
+        if !self.config.patch_remediation_enabled {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "patch remediation disabled".to_string(),
+            };
+        }
+        if self.corrupt_on_load {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "patch state store corrupt on load".to_string(),
+            };
+        }
+
+        let id = self.data.next_id;
+        self.data.next_id = id.saturating_add(1);
+        self.data.records.push(PatchRecord {
+            id,
+            proposal,
+            state: RemediationState::PendingApproval,
+            created_at: now,
+            updated_at: now,
+            actor_uid: None,
+            reason: sanitise_summary(reason, MAX_SUMMARY_CHARS),
+            applied_at: None,
+            verified_at: None,
+            pre_upgrade_nevra: Vec::new(),
+            tx_id: None,
+            reboot_required: false,
+        });
+        if audit
+            .emit_remediation("patch_proposed", None, id, None, reason)
+            .is_err()
+            || !self.persist(now)
+        {
+            if let Some(j) = self.find(id) {
+                self.data.records.remove(j);
+            }
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "failed to persist remote patch proposal".to_string(),
+            };
+        }
+
+        let Some(i) = self.find(id) else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "patch record missing after persist".to_string(),
+            };
+        };
+        let pre = match self.precheck(&self.data.records[i].clone()) {
+            Ok(p) => p,
+            Err(why) => {
+                // Never leave orphaned PendingApproval on remote precheck failure.
+                if let Some(j) = self.find(id) {
+                    let r = &mut self.data.records[j];
+                    r.state = RemediationState::Failed;
+                    r.reason = sanitise_summary(why, MAX_SUMMARY_CHARS);
+                    r.updated_at = now;
+                }
+                let _ = audit.emit_remediation("patch_precheck_failed", None, id, None, why);
+                let _ = self.persist(now);
+                return RemoteExecOutcome {
+                    status: RemoteOpStatus::PrecheckFailed,
+                    local_remediation_id: Some(id),
+                    rollback_triggered: false,
+                    reboot_required: false,
+                    summary: why.to_string(),
+                };
+            }
+        };
+
+        if audit
+            .emit_remediation("patch_approved", None, id, None, reason)
+            .is_err()
+        {
+            self.fail_record(id, None, now, "audit write failed before upgrade", audit);
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: Some(id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "audit write failed before upgrade".to_string(),
+            };
+        }
+
+        if let Some(j) = self.find(id) {
+            let r = &mut self.data.records[j];
+            r.state = RemediationState::Approved;
+            r.pre_upgrade_nevra = pre;
+            r.updated_at = now;
+        }
+        if !self.persist(now) {
+            self.fail_record(id, None, now, "state store write failed", audit);
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: Some(id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "state store write failed".to_string(),
+            };
+        }
+
+        let Some(i) = self.find(id) else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: Some(id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "patch record missing before upgrade".to_string(),
+            };
+        };
+        let mut argv = vec!["upgrade"];
+        let rec = self.data.records[i].clone();
+        argv.extend(rec.proposal.names());
+        let tx = match self.helper_run(&argv) {
+            Some((true, out)) => out
+                .lines()
+                .find_map(|l| l.strip_prefix("tx_id=")?.trim().parse::<u64>().ok()),
+            _ => None,
+        };
+        let Some(tx) = tx else {
+            self.fail_record(id, None, now, "dnf5 upgrade failed", audit);
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: Some(id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "dnf5 upgrade failed".to_string(),
+            };
+        };
+
+        if let Some(j) = self.find(id) {
+            let r = &mut self.data.records[j];
+            r.state = RemediationState::Executed;
+            r.tx_id = Some(tx);
+            r.applied_at = Some(now);
+            r.updated_at = now;
+        }
+        let _ = audit.emit_remediation("patch_executed", None, id, None, "upgrade executed");
+        let _ = self.persist(now);
+
+        let Some(i) = self.find(id) else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: Some(id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "patch record missing before verify".to_string(),
+            };
+        };
+        match self.verify(&self.data.records[i].clone()) {
+            Ok(reboot) => {
+                if let Some(j) = self.find(id) {
+                    let r = &mut self.data.records[j];
+                    r.state = RemediationState::Verified;
+                    r.verified_at = Some(now);
+                    r.reboot_required = reboot;
+                    r.updated_at = now;
+                }
+                let _ = audit.emit_remediation("patch_verified", None, id, None, "verified");
+                if !self.persist(now) {
+                    return RemoteExecOutcome {
+                        status: RemoteOpStatus::Failed,
+                        local_remediation_id: Some(id),
+                        rollback_triggered: false,
+                        reboot_required: reboot,
+                        summary: "verified but state store persist failed".to_string(),
+                    };
+                }
+                RemoteExecOutcome {
+                    status: RemoteOpStatus::Verified,
+                    local_remediation_id: Some(id),
+                    rollback_triggered: false,
+                    reboot_required: reboot,
+                    summary: if reboot {
+                        "package patch verified; reboot recommended".to_string()
+                    } else {
+                        "package patch verified".to_string()
+                    },
+                }
+            }
+            Err(why) => {
+                // Retain tx_id for explicit rollback.
+                self.fail_record(id, None, now, why, audit);
+                RemoteExecOutcome {
+                    status: RemoteOpStatus::Failed,
+                    local_remediation_id: Some(id),
+                    rollback_triggered: false,
+                    reboot_required: false,
+                    summary: why.to_string(),
+                }
+            }
+        }
+    }
+
+    /// Typed T4 remote `package_patch_rollback` execution (TASK-040).
+    /// Blocks `patch.state` quarantine `next_id = 1` ID-aliasing by verifying canonical
+    /// `targets` SHA-256 matches `expected_targets_sha256` before reading local `tx_id`.
+    pub fn execute_remote_patch_rollback(
+        &mut self,
+        local_remediation_id: u64,
+        expected_targets_sha256: &str,
+        reason: &str,
+        now: u64,
+        audit: &mut dyn RemediationAuditSink,
+    ) -> retris_core::cloud::RemoteExecOutcome {
+        use retris_core::cloud::{
+            canonical_targets_sha256, RemoteExecOutcome, RemoteOpStatus, RemotePatchTarget,
+        };
+        if !self.config.patch_remediation_enabled {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "patch remediation disabled".to_string(),
+            };
+        }
+        if self.corrupt_on_load {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "patch state store corrupt on load".to_string(),
+            };
+        }
+        let Some(i) = self.find(local_remediation_id) else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "local patch record not found".to_string(),
+            };
+        };
+        let rec = self.data.records[i].clone();
+        let remote_targets: Vec<RemotePatchTarget> = rec
+            .proposal
+            .targets
+            .iter()
+            .map(|t| RemotePatchTarget {
+                name: t.name.clone(),
+                fixed_evr: t.fixed_evr.clone(),
+            })
+            .collect();
+        let actual_digest = match canonical_targets_sha256(&remote_targets) {
+            Ok(d) => d,
+            Err(_) => {
+                return RemoteExecOutcome {
+                    status: RemoteOpStatus::RejectedByAgent,
+                    local_remediation_id: Some(local_remediation_id),
+                    rollback_triggered: false,
+                    reboot_required: false,
+                    summary: "failed to compute local target digest".to_string(),
+                };
+            }
+        };
+        if actual_digest != expected_targets_sha256 {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "local patch target digest mismatch".to_string(),
+            };
+        }
+        let eligible = matches!(
+            rec.state,
+            RemediationState::Executed | RemediationState::Verified | RemediationState::Failed
+        );
+        let Some(tx) = rec.tx_id.filter(|_| eligible) else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "local patch record not eligible for rollback".to_string(),
+            };
+        };
+        if audit
+            .emit_remediation(
+                "patch_rollback_initiated",
+                None,
+                local_remediation_id,
+                None,
+                reason,
+            )
+            .is_err()
+        {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "audit write failed before rollback".to_string(),
+            };
+        }
+
+        let tx_s = tx.to_string();
+        let undone = matches!(self.helper_run(&["undo", &tx_s]), Some((true, _)));
+        let mut restored = false;
+        if undone {
+            let mut now_nevra = Vec::new();
+            let mut ok = true;
+            for t in &rec.proposal.targets {
+                match self.installed(&t.name) {
+                    Ok(v) => now_nevra.extend(v.into_iter().map(|(n, _)| n)),
+                    Err(_) => ok = false,
+                }
+            }
+            let mut want = rec.pre_upgrade_nevra.clone();
+            want.sort();
+            now_nevra.sort();
+            restored = ok && want == now_nevra;
+        }
+        let Some(j) = self.find(local_remediation_id) else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RollbackFailed,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: true,
+                reboot_required: false,
+                summary: format!("manual recovery required: review dnf5 history info {tx}"),
+            };
+        };
+        let r = &mut self.data.records[j];
+        r.updated_at = now;
+        if restored {
+            r.state = RemediationState::RolledBack;
+            r.reason = sanitise_summary(reason, MAX_SUMMARY_CHARS);
+            let _ = audit.emit_remediation(
+                "patch_rollback_completed",
+                None,
+                local_remediation_id,
+                None,
+                "rollback completed",
+            );
+            let _ = self.persist(now);
+            RemoteExecOutcome {
+                status: RemoteOpStatus::RolledBack,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: true,
+                reboot_required: false,
+                summary: "package patch rolled back and verified".to_string(),
+            }
+        } else {
+            let msg = format!("manual recovery required: review dnf5 history info {tx}");
+            r.state = RemediationState::RollbackFailed;
+            r.reason = sanitise_summary(&msg, MAX_SUMMARY_CHARS);
+            let _ = audit.emit_remediation(
+                "patch_rollback_failed",
+                None,
+                local_remediation_id,
+                None,
+                "rollback failed; manual recovery required",
+            );
+            let _ = self.persist(now);
+            RemoteExecOutcome {
+                status: RemoteOpStatus::RollbackFailed,
+                local_remediation_id: Some(local_remediation_id),
+                rollback_triggered: true,
+                reboot_required: false,
+                summary: msg,
+            }
         }
     }
 }

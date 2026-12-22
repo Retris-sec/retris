@@ -197,7 +197,7 @@ pub fn parse_strict_utc_secs(s: &str) -> Result<i64> {
     Ok(epoch)
 }
 
-fn parse_strict_key_id(s: &str) -> Result<&str> {
+pub(crate) fn parse_strict_key_id(s: &str) -> Result<&str> {
     if s.is_empty() || s.len() > 64 {
         return Err(Error::usage("invalid policy key_id length"));
     }
@@ -210,7 +210,7 @@ fn parse_strict_key_id(s: &str) -> Result<&str> {
     Ok(s)
 }
 
-fn decode_lower_hex_n<const N: usize>(s: &str) -> Result<[u8; N]> {
+pub(crate) fn decode_lower_hex_n<const N: usize>(s: &str) -> Result<[u8; N]> {
     let b = s.as_bytes();
     if b.len() != N * 2 {
         return Err(Error::usage("invalid hex length"));
@@ -605,6 +605,27 @@ pub fn load_effective_policy(state_dir: &Path, now_unix: i64) -> Result<Effectiv
     Ok(EffectivePolicy::Active { state, payload })
 }
 
+/// Read-only helper for `remote_ops.rs` forward cross-store tenant pin check.
+/// Acquires `policy.state.lock` (called under `remote-ops.state.lock` — honors lock order).
+/// Returns `Ok(None)` ONLY when `policy.state` is missing; fails closed on any error.
+pub(crate) fn read_pinned_tenant_id_readonly(state_dir: &Path) -> Result<Option<String>> {
+    reject_if_symlink(state_dir)?;
+    if !state_dir.exists() {
+        return Ok(None);
+    }
+    verify_private_dir_mode(state_dir)?;
+    let path = state_file_path(state_dir);
+    reject_if_symlink(&path)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let _lock = acquire_lock(state_dir)?;
+    match read_state_file(state_dir, &path)? {
+        Some(s) => Ok(s.pinned_tenant_id),
+        None => Ok(None),
+    }
+}
+
 /// Verify and atomically persist a policy bundle (steps 1–7, locked via `policy.state.lock`).
 pub fn apply_verified_policy(
     state_dir: &Path,
@@ -615,6 +636,16 @@ pub fn apply_verified_policy(
 ) -> Result<PolicyApplyOutcome> {
     let (bundle, bundle_hash) =
         verify_policy_bundle(raw_bytes, enrolled_host_id, pinned_keys, now_unix)?;
+
+    // Reverse cross-store tenant pin check BEFORE acquiring policy.state.lock
+    // (preserves deadlock-free lock order: remote-ops.state.lock -> policy.state.lock).
+    if let Some(remote_op_tenant) =
+        crate::cloud::remote_ops::read_pinned_tenant_id_readonly(state_dir)?
+    {
+        if bundle.tenant_id != remote_op_tenant {
+            return Err(Error::new(ErrorKind::Internal, "tenant_mismatch_rejected"));
+        }
+    }
 
     // 6. Lock, reload, first-use tenant pin, anti-replay & anti-equivocation
     let _lock = acquire_lock(state_dir)?;

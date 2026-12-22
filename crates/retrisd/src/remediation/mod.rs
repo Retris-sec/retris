@@ -17,7 +17,10 @@ use retris_core::{
 };
 
 use approval::{mark_approved, mark_rejected};
-use executor::{apply_block, build_lockout_context, precheck_block, resolve_nft_path};
+use executor::{
+    apply_block, build_lockout_context, has_net_admin, is_triple_present, precheck_block,
+    remove_block_and_confirm, resolve_nft_path,
+};
 use rollback::execute_rollback;
 use store::{RemediationStore, StoreData, StoreLoad};
 use verify::{verify_immediate, verify_observation};
@@ -82,6 +85,380 @@ impl RemediationCoordinator {
         audit: &mut dyn RemediationAuditSink,
     ) -> RemediationResponse {
         self.patch.handle_propose(actor_uid, req, now_secs, audit)
+    }
+
+    /// Typed T4 remote `temporary_firewall_block` execution (TASK-040).
+    /// Enforces `firewall_control_enabled && remediation_enabled`, `CAP_NET_ADMIN`,
+    /// `/proc/net` lockout guard, exact `duration_secs` (`60..=86400`), immediate read-back
+    /// verify, and auto-rollback on verification failure.
+    pub fn execute_remote_firewall_block(
+        &mut self,
+        block: BlockRequest,
+        reason: &str,
+        root: &Path,
+        now_secs: u64,
+        audit: &mut dyn RemediationAuditSink,
+    ) -> retris_core::cloud::RemoteExecOutcome {
+        use retris_core::cloud::{
+            RemoteExecOutcome, RemoteOpStatus, MAX_REMOTE_BLOCK_DURATION_SECS,
+            MIN_REMOTE_BLOCK_DURATION_SECS,
+        };
+        if !self.config.firewall_control_enabled || !self.config.remediation_enabled {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "firewall control or remediation disabled".to_string(),
+            };
+        }
+        if block.duration_secs < u64::from(MIN_REMOTE_BLOCK_DURATION_SECS)
+            || block.duration_secs > u64::from(MAX_REMOTE_BLOCK_DURATION_SECS)
+        {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::PrecheckFailed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "block duration out of range".to_string(),
+            };
+        }
+        if precheck_block(&self.config, root, &block).is_err() {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::PrecheckFailed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "firewall precheck failed".to_string(),
+            };
+        }
+        let Ok(id) = RemediationId::new(self.data.next_id) else {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "invalid remediation id".to_string(),
+            };
+        };
+        if audit
+            .emit_remediation("remediation_approved", None, id.get(), Some(&block), reason)
+            .is_err()
+        {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "audit write failed before nft apply".to_string(),
+            };
+        }
+        let ctx = retris_core::RemediationContext {
+            id,
+            risk_score: 0,
+            affected_asset: sanitise_summary(
+                &format!("{}:{}", block.protocol.name(), block.port),
+                256,
+            ),
+            attack_vector: "remote_approved_block".to_string(),
+            action: RemediationAction::TemporaryFirewallBlock(block),
+            evidence: sanitise_summary(reason, 256),
+            blast_radius: "single_tuple_temporary_block".to_string(),
+        };
+        self.data.next_id = self.data.next_id.saturating_add(1);
+        let idx = self.data.records.len();
+        self.data.records.push(RemediationRecord {
+            context: ctx,
+            state: RemediationState::Approved,
+            created_at: now_secs,
+            updated_at: now_secs,
+            actor_uid: None,
+            reason: sanitise_summary(reason, 256),
+            applied_at: None,
+            verified_at: None,
+        });
+
+        let nft_path = resolve_nft_path(&self.config);
+        if apply_block(&nft_path, &block).is_err() {
+            self.data.records[idx].state = RemediationState::Failed;
+            self.data.records[idx].updated_at = now_secs;
+            RemediationStore::prune(&mut self.data, now_secs);
+            let _ = self.store.save(&self.data);
+            let _ = audit.emit_remediation(
+                "remediation_failed",
+                None,
+                id.get(),
+                Some(&block),
+                "nft apply failed",
+            );
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: Some(id.get()),
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "nft apply failed".to_string(),
+            };
+        }
+
+        let ver = verify_immediate(&nft_path, &self.data.records[idx], &block);
+        if !ver.passed {
+            let _ = audit.emit_remediation(
+                "remediation_rollback_initiated",
+                None,
+                id.get(),
+                Some(&block),
+                ver.detail,
+            );
+            if execute_rollback(
+                &nft_path,
+                &mut self.data.records[idx],
+                &block,
+                None,
+                "auto rollback on remote sync verification failure",
+                now_secs,
+            )
+            .is_ok()
+            {
+                let _ = audit.emit_remediation(
+                    "remediation_rollback_completed",
+                    None,
+                    id.get(),
+                    Some(&block),
+                    "sync verification rollback completed",
+                );
+                RemediationStore::prune(&mut self.data, now_secs);
+                let _ = self.store.save(&self.data);
+                return RemoteExecOutcome {
+                    status: RemoteOpStatus::RolledBack,
+                    local_remediation_id: Some(id.get()),
+                    rollback_triggered: true,
+                    reboot_required: false,
+                    summary: "immediate verification failed; rolled back".to_string(),
+                };
+            }
+            self.data.records[idx].state = RemediationState::Failed;
+            self.data.records[idx].updated_at = now_secs;
+            RemediationStore::prune(&mut self.data, now_secs);
+            let _ = self.store.save(&self.data);
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RollbackFailed,
+                local_remediation_id: Some(id.get()),
+                rollback_triggered: true,
+                reboot_required: false,
+                summary: "immediate verification and auto-rollback failed".to_string(),
+            };
+        }
+
+        self.data.records[idx].state = RemediationState::Executed;
+        self.data.records[idx].applied_at = Some(now_secs);
+        self.data.records[idx].updated_at = now_secs;
+        RemediationStore::prune(&mut self.data, now_secs);
+        let save_idx = self.data.records.iter().position(|r| r.context.id == id);
+        if audit
+            .emit_remediation(
+                "remediation_executed",
+                None,
+                id.get(),
+                Some(&block),
+                "remote nft block applied and confirmed",
+            )
+            .is_err()
+            || self.store.save(&self.data).is_err()
+        {
+            let rb_ok = if let Some(j) = save_idx {
+                execute_rollback(
+                    &nft_path,
+                    &mut self.data.records[j],
+                    &block,
+                    None,
+                    "rollback due to audit/store failure",
+                    now_secs,
+                )
+                .is_ok()
+            } else {
+                remove_block_and_confirm(&nft_path, &block).is_ok()
+            };
+            if rb_ok {
+                RemediationStore::prune(&mut self.data, now_secs);
+                let _ = self.store.save(&self.data);
+                return RemoteExecOutcome {
+                    status: RemoteOpStatus::Failed,
+                    local_remediation_id: Some(id.get()),
+                    rollback_triggered: true,
+                    reboot_required: false,
+                    summary: "audit or state store save failed; rolled back".to_string(),
+                };
+            }
+            if let Some(j) = save_idx {
+                self.data.records[j].state = RemediationState::Failed;
+                self.data.records[j].updated_at = now_secs;
+            }
+            let _ = audit.emit_remediation(
+                "remediation_rollback_failed",
+                None,
+                id.get(),
+                Some(&block),
+                "audit or state store save failed and auto-rollback failed",
+            );
+            RemediationStore::prune(&mut self.data, now_secs);
+            let _ = self.store.save(&self.data);
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RollbackFailed,
+                local_remediation_id: Some(id.get()),
+                rollback_triggered: true,
+                reboot_required: false,
+                summary:
+                    "audit or state store save failed; auto-rollback failed; manual check required"
+                        .to_string(),
+            };
+        }
+
+        RemoteExecOutcome {
+            status: RemoteOpStatus::Verified,
+            local_remediation_id: Some(id.get()),
+            rollback_triggered: false,
+            reboot_required: false,
+            summary: "firewall block applied and verified".to_string(),
+        }
+    }
+
+    /// Typed T4 remote `firewall_unblock` execution (TASK-040).
+    /// Checks `firewall_control_enabled && remediation_enabled`, `CAP_NET_ADMIN`, `nft` binary,
+    /// verifies element presence first (`precheck_failed` if absent), removes & confirms read-back,
+    /// and reconciles any matching active `remediation.state` record to `RolledBack`.
+    pub fn execute_remote_firewall_unblock(
+        &mut self,
+        block: BlockRequest,
+        reason: &str,
+        root: &Path,
+        now_secs: u64,
+        audit: &mut dyn RemediationAuditSink,
+    ) -> retris_core::cloud::RemoteExecOutcome {
+        use retris_core::cloud::{RemoteExecOutcome, RemoteOpStatus};
+        if !self.config.firewall_control_enabled || !self.config.remediation_enabled {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::RejectedByAgent,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "firewall control or remediation disabled".to_string(),
+            };
+        }
+        if !has_net_admin(root) {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::PrecheckFailed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "missing CAP_NET_ADMIN".to_string(),
+            };
+        }
+        let nft_path = resolve_nft_path(&self.config);
+        if !nft_path.is_file() {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::PrecheckFailed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "nft binary unavailable".to_string(),
+            };
+        }
+        match is_triple_present(&nft_path, &block) {
+            Ok(true) => {}
+            Ok(false) => {
+                return RemoteExecOutcome {
+                    status: RemoteOpStatus::PrecheckFailed,
+                    local_remediation_id: None,
+                    rollback_triggered: false,
+                    reboot_required: false,
+                    summary: "firewall element not present".to_string(),
+                };
+            }
+            Err(_) => {
+                return RemoteExecOutcome {
+                    status: RemoteOpStatus::PrecheckFailed,
+                    local_remediation_id: None,
+                    rollback_triggered: false,
+                    reboot_required: false,
+                    summary: "nft list set failed".to_string(),
+                };
+            }
+        }
+        if remove_block_and_confirm(&nft_path, &block).is_err() {
+            return RemoteExecOutcome {
+                status: RemoteOpStatus::Failed,
+                local_remediation_id: None,
+                rollback_triggered: false,
+                reboot_required: false,
+                summary: "nft delete or read-back verify failed".to_string(),
+            };
+        }
+
+        // Reconcile matching active records so tick_async_verify does not emit stale rollback logs.
+        let mut matched_id: Option<u64> = None;
+        let mut changed = false;
+        for rec in &mut self.data.records {
+            if !rec.state.is_terminal() {
+                let RemediationAction::TemporaryFirewallBlock(b) = rec.context.action;
+                if b.source == block.source && b.protocol == block.protocol && b.port == block.port
+                {
+                    rec.state = RemediationState::RolledBack;
+                    rec.updated_at = now_secs;
+                    rec.reason = sanitise_summary(reason, 256);
+                    if matched_id.is_none() {
+                        matched_id = Some(rec.context.id.get());
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.store.save(&self.data);
+        }
+        let _ = audit.emit_remediation(
+            "remediation_rollback_completed",
+            None,
+            matched_id.unwrap_or(0),
+            Some(&block),
+            reason,
+        );
+        RemoteExecOutcome {
+            status: RemoteOpStatus::Verified,
+            local_remediation_id: matched_id,
+            rollback_triggered: false,
+            reboot_required: false,
+            summary: "firewall element removed and confirmed".to_string(),
+        }
+    }
+
+    /// Typed T4 remote `package_patch` delegation (TASK-040).
+    pub fn execute_remote_package_patch(
+        &mut self,
+        proposal: retris_core::PatchProposal,
+        reason: &str,
+        now_secs: u64,
+        audit: &mut dyn RemediationAuditSink,
+    ) -> retris_core::cloud::RemoteExecOutcome {
+        self.patch
+            .execute_remote_patch(proposal, reason, now_secs, audit)
+    }
+
+    /// Typed T4 remote `package_patch_rollback` delegation (TASK-040).
+    pub fn execute_remote_patch_rollback(
+        &mut self,
+        local_remediation_id: u64,
+        expected_targets_sha256: &str,
+        reason: &str,
+        now_secs: u64,
+        audit: &mut dyn RemediationAuditSink,
+    ) -> retris_core::cloud::RemoteExecOutcome {
+        self.patch.execute_remote_patch_rollback(
+            local_remediation_id,
+            expected_targets_sha256,
+            reason,
+            now_secs,
+            audit,
+        )
     }
 
     pub fn was_corrupt_on_load(&self) -> bool {

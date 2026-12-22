@@ -72,7 +72,7 @@ const USAGE: &str = "Usage: retris-cli [--version|--help|detect-ssh-brute-force 
      report-hardening [--unit <name>] [--top <n>] [--format text|json] [--systemd-analyze-path <abs-path>] [--timeout-secs <n>]|\
      report-state-graph [--advisories <path>|--cache-dir <dir>] [--correlate-exposure] [--allow-stale] [--format text|json]|\
      scorecard (--advisories <path>|--cache-dir <dir>) [--ruleset priority-ruleset-v1|priority-ruleset-v2] [--correlate-exposure] [--enrichment <path>] [--include-exposure-summary] [--mode audit|diagnostic] [--allow-stale] [--output <path>]|\
-     cloud <enroll|rotate-key|status|push-once|disable|policy-status|policy-rollback> ...]";
+     cloud <enroll|rotate-key|status|push-once|disable|policy-status|policy-rollback|remote-ops-status> ...]";
 
 /// The commands this CLI understands. Binary-private: parsing is
 /// an internal detail, not a public contract.
