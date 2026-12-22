@@ -365,8 +365,10 @@ fn run_daemon_loop(
         .collect();
     let mut batch_buf: Vec<u8> = Vec::new();
     let mut line_buf: Vec<u8> = Vec::new();
-    let interval = poll_interval(config);
-    let cloud_sync_handle = CloudSyncHandle::start(config, shutdown.clone());
+    let base_interval = poll_interval(config);
+    let scan_interval_secs = Arc::new(std::sync::atomic::AtomicU64::new(config.scan_interval_secs));
+    let cloud_sync_handle =
+        CloudSyncHandle::start(config, shutdown.clone(), scan_interval_secs.clone());
 
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -508,6 +510,12 @@ fn run_daemon_loop(
         // Sleep until next interval in chunks so shutdown is observed
         // promptly (spec: exit < 2s after SIGTERM, even with interval 3600s).
         let elapsed = scan_start.elapsed();
+        let current_scan_secs = scan_interval_secs.load(Ordering::Relaxed).clamp(10, 3600);
+        let interval = if current_scan_secs == config.scan_interval_secs {
+            base_interval
+        } else {
+            Duration::from_secs(current_scan_secs)
+        };
         if elapsed < interval {
             let mut remaining = interval - elapsed;
             while remaining > Duration::ZERO {

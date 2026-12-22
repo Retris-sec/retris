@@ -5,24 +5,28 @@
 //! (`0` new external Cargo crates) under T1 read-only boundaries (`D-021-06`).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use retris_core::cloud::transport::{
-    generate_nonce_hex, invoke_curl_post, read_os_release, read_uptime_secs, DEFAULT_CURL_PATH,
+    generate_nonce_hex, invoke_curl_get, invoke_curl_post, read_os_release, read_uptime_secs,
+    DEFAULT_CURL_PATH,
 };
 use retris_core::cloud::{
-    compute_state_hash, encode_ingest_batch, load_credentials, save_credentials, sign_request_hmac,
-    AlertSummary, BackoffState, HostHeartbeat, IngestBatch, PostureSummary, SyncRingBuffer,
-    CLOUD_SCHEMA_VERSION, MAX_RING_BATCHES, MAX_RING_BYTES,
+    apply_verified_policy, compute_state_hash, encode_ingest_batch, load_credentials,
+    load_effective_policy, save_credentials, sign_request_hmac,
+    validate_policy_signing_public_keys, AlertSummary, BackoffState, EffectivePolicy,
+    HostHeartbeat, IngestBatch, PolicyApplyOutcome, PolicyPayloadV1, PostureSummary,
+    SyncRingBuffer, CLOUD_SCHEMA_VERSION, MAX_RING_BATCHES, MAX_RING_BYTES,
 };
 use retris_core::vuln::sync::{format_rfc3339_utc, validate_source_url};
 use retris_core::{DaemonConfig, VERSION};
 
 const INGEST_PATH: &str = "/v1/ingest";
+const POLICY_PULL_PATH: &str = "/v1/agent/policy";
 const SNAPSHOT_CHANNEL_CAP: usize = 4;
 const MAX_DRAIN_PER_TICK: usize = 32;
 
@@ -35,6 +39,8 @@ pub struct CloudSyncConfig {
     pub curl_path: PathBuf,
     pub timeout_secs: u64,
     pub allow_localhost: bool,
+    pub allow_remote_policy: bool,
+    pub policy_signing_public_keys: Vec<String>,
 }
 
 impl From<&DaemonConfig> for CloudSyncConfig {
@@ -50,6 +56,8 @@ impl From<&DaemonConfig> for CloudSyncConfig {
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_CURL_PATH)),
             timeout_secs: cfg.cloud_sync_timeout_secs,
             allow_localhost: cfg.cloud_sync_allow_localhost,
+            allow_remote_policy: cfg.allow_remote_policy,
+            policy_signing_public_keys: cfg.policy_signing_public_keys.clone(),
         }
     }
 }
@@ -148,7 +156,7 @@ fn escape_json_str(s: &str) -> String {
     out
 }
 
-/// Stateful worker managing delta-skip hashing, bounded ring buffer, and backoff.
+/// Stateful worker managing delta-skip hashing, bounded ring buffer, backoff, and T2 policy pull.
 #[derive(Debug)]
 pub struct CloudSyncWorker {
     config: CloudSyncConfig,
@@ -156,17 +164,244 @@ pub struct CloudSyncWorker {
     in_flight: Option<String>,
     backoff: BackoffState,
     last_state_hash: Option<String>,
+    scan_interval_secs: Arc<AtomicU64>,
+    base_scan_interval_secs: u64,
+    effective_sync_interval_secs: u64,
+    effective_sync_timeout_secs: u64,
+    last_expired_revision: Option<u64>,
+    last_unchanged_revision: Option<u64>,
+    last_rejected_reason: Option<String>,
 }
 
 impl CloudSyncWorker {
     /// Construct a new worker from [`CloudSyncConfig`].
     pub fn new(config: CloudSyncConfig) -> Self {
+        let base_scan = retris_core::monitor::DEFAULT_SCAN_INTERVAL_SECS;
+        Self::new_with_scan_interval(config, Arc::new(AtomicU64::new(base_scan)), base_scan)
+    }
+
+    /// Construct a new worker sharing the daemon's live scan interval atomic.
+    pub fn new_with_scan_interval(
+        config: CloudSyncConfig,
+        scan_interval_secs: Arc<AtomicU64>,
+        base_scan_interval_secs: u64,
+    ) -> Self {
+        let sync_interval = config.interval_secs;
+        let sync_timeout = config.timeout_secs;
         Self {
             config,
             buffer: SyncRingBuffer::new(MAX_RING_BYTES, MAX_RING_BATCHES),
             in_flight: None,
             backoff: BackoffState::default(),
             last_state_hash: None,
+            scan_interval_secs,
+            base_scan_interval_secs,
+            effective_sync_interval_secs: sync_interval,
+            effective_sync_timeout_secs: sync_timeout,
+            last_expired_revision: None,
+            last_unchanged_revision: None,
+            last_rejected_reason: None,
+        }
+    }
+
+    pub fn effective_sync_interval_secs(&self) -> u64 {
+        self.effective_sync_interval_secs
+    }
+
+    pub fn effective_sync_timeout_secs(&self) -> u64 {
+        self.effective_sync_timeout_secs
+    }
+
+    pub fn effective_scan_interval_secs(&self) -> u64 {
+        self.scan_interval_secs.load(Ordering::Relaxed)
+    }
+
+    fn apply_tuning_in_memory(&mut self, payload: Option<&PolicyPayloadV1>) {
+        let scan = payload
+            .and_then(|p| p.scan_interval_secs)
+            .unwrap_or(self.base_scan_interval_secs)
+            .clamp(10, 3600);
+        let sync_int = payload
+            .and_then(|p| p.cloud_sync_interval_secs)
+            .unwrap_or(self.config.interval_secs)
+            .clamp(60, 3600);
+        let sync_to = payload
+            .and_then(|p| p.cloud_sync_timeout_secs)
+            .unwrap_or(self.config.timeout_secs)
+            .clamp(1, 60);
+        self.scan_interval_secs.store(scan, Ordering::Relaxed);
+        self.effective_sync_interval_secs = sync_int;
+        self.effective_sync_timeout_secs = sync_to;
+    }
+
+    fn emit_policy_event(now_unix: u64, event_type: &str, detail_json: &str) {
+        let ts = format_rfc3339_utc(i64::try_from(now_unix).unwrap_or(0))
+            .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
+        eprintln!(
+            "{{\"timestamp\":\"{}\",\"event_type\":\"{event_type}\",{detail_json}}}",
+            escape_json_str(&ts)
+        );
+    }
+
+    /// Reload Class A `policy.state` (picking up offline rollbacks & active expiry),
+    /// then pull `GET /v1/agent/policy` when `allow_remote_policy == true`.
+    pub fn policy_pull_tick(&mut self, now_unix: u64) {
+        if !self.config.allow_remote_policy || self.backoff.is_revoked() {
+            return;
+        }
+        let Some(state_dir) = self.config.state_dir.clone() else {
+            return;
+        };
+        let now_i64 = i64::try_from(now_unix).unwrap_or(0);
+
+        // Step 1: Reload local policy.state & handle offline rollback/expiry before network pull.
+        match load_effective_policy(&state_dir, now_i64) {
+            Ok(EffectivePolicy::Active { payload, .. }) => {
+                self.apply_tuning_in_memory(Some(&payload));
+                self.last_expired_revision = None;
+                self.last_rejected_reason = None;
+            }
+            Ok(EffectivePolicy::Inactive { .. }) => {
+                self.apply_tuning_in_memory(None);
+                self.last_expired_revision = None;
+                self.last_rejected_reason = None;
+            }
+            Ok(EffectivePolicy::Expired { state }) => {
+                self.apply_tuning_in_memory(None);
+                if self.last_expired_revision != Some(state.active_revision) {
+                    self.last_expired_revision = Some(state.active_revision);
+                    Self::emit_policy_event(
+                        now_unix,
+                        "policy_expired",
+                        &format!("\"revision\":{}", state.active_revision),
+                    );
+                }
+            }
+            Err(_) => {
+                self.apply_tuning_in_memory(None);
+                Self::emit_policy_event(
+                    now_unix,
+                    "policy_rejected",
+                    "\"reason\":\"policy_state_error\"",
+                );
+                return;
+            }
+        }
+
+        let Ok(pinned_keys) =
+            validate_policy_signing_public_keys(&self.config.policy_signing_public_keys)
+        else {
+            Self::emit_policy_event(
+                now_unix,
+                "policy_rejected",
+                "\"reason\":\"invalid_pinned_keys\"",
+            );
+            return;
+        };
+
+        let Ok(Some(mut creds)) = load_credentials(&state_dir) else {
+            return;
+        };
+        if creds.revoked || !creds.enabled {
+            return;
+        }
+        let Ok(base_url) = validate_source_url(&creds.api_base_url, self.config.allow_localhost)
+        else {
+            return;
+        };
+        let Ok(nonce) = generate_nonce_hex() else {
+            return;
+        };
+        let Ok(sig) = sign_request_hmac(
+            &creds.secret_hex,
+            "GET",
+            POLICY_PULL_PATH,
+            now_unix,
+            &nonce,
+            b"",
+        ) else {
+            return;
+        };
+
+        let endpoint = format!("{}{}", base_url.trim_end_matches('/'), POLICY_PULL_PATH);
+        match invoke_curl_get(
+            &self.config.curl_path,
+            &endpoint,
+            self.effective_sync_timeout_secs,
+            &creds.host_id,
+            now_unix,
+            &nonce,
+            &sig,
+        ) {
+            Ok(resp) if resp.status == 204 => {}
+            Ok(resp) if resp.status == 401 || resp.status == 403 => {
+                self.backoff.record_revoked();
+                creds.revoked = true;
+                let _ = save_credentials(&state_dir, &creds);
+            }
+            Ok(resp) if resp.status == 200 => {
+                match apply_verified_policy(
+                    &state_dir,
+                    &resp.body,
+                    &creds.host_id,
+                    &pinned_keys,
+                    now_i64,
+                ) {
+                    Ok(PolicyApplyOutcome::Applied {
+                        revision,
+                        policy_id,
+                        payload,
+                    }) => {
+                        self.apply_tuning_in_memory(Some(&payload));
+                        self.last_expired_revision = None;
+                        self.last_unchanged_revision = None;
+                        self.last_rejected_reason = None;
+                        Self::emit_policy_event(
+                            now_unix,
+                            "policy_applied",
+                            &format!(
+                                "\"revision\":{revision},\"policy_id\":\"{}\"",
+                                escape_json_str(&policy_id)
+                            ),
+                        );
+                    }
+                    Ok(PolicyApplyOutcome::Unchanged { revision }) => {
+                        if self.last_unchanged_revision != Some(revision) {
+                            self.last_unchanged_revision = Some(revision);
+                            Self::emit_policy_event(
+                                now_unix,
+                                "policy_unchanged",
+                                &format!("\"revision\":{revision}"),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let reason = e.message().to_string();
+                        if self.last_rejected_reason.as_deref() != Some(reason.as_str()) {
+                            self.last_rejected_reason = Some(reason.clone());
+                            Self::emit_policy_event(
+                                now_unix,
+                                "policy_rejected",
+                                &format!("\"reason\":\"{}\"", escape_json_str(&reason)),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(resp) => {
+                Self::emit_policy_event(
+                    now_unix,
+                    "policy_rejected",
+                    &format!("\"reason\":\"http_{}\"", resp.status),
+                );
+            }
+            Err(e) => {
+                Self::emit_policy_event(
+                    now_unix,
+                    "policy_rejected",
+                    &format!("\"reason\":\"{}\"", escape_json_str(e.message())),
+                );
+            }
         }
     }
 
@@ -325,7 +560,7 @@ impl CloudSyncWorker {
             match invoke_curl_post(
                 &self.config.curl_path,
                 &endpoint,
-                self.config.timeout_secs,
+                self.effective_sync_timeout_secs,
                 &creds.host_id,
                 now_unix,
                 &nonce,
@@ -385,16 +620,25 @@ pub struct CloudSyncHandle {
 impl CloudSyncHandle {
     /// Start the background sync thread if `config.cloud_sync_enabled` is `true`.
     /// Returns `None` when disabled (zero threads spawned, zero egress).
-    pub fn start(config: &DaemonConfig, shutdown: Arc<AtomicBool>) -> Option<Self> {
+    pub fn start(
+        config: &DaemonConfig,
+        shutdown: Arc<AtomicBool>,
+        scan_interval_secs: Arc<AtomicU64>,
+    ) -> Option<Self> {
         if !config.cloud_sync_enabled {
             return None;
         }
         let sync_cfg = CloudSyncConfig::from(config);
+        let base_scan = config.scan_interval_secs;
         let (tx, rx) = mpsc::sync_channel::<CloudSyncSnapshot>(SNAPSHOT_CHANNEL_CAP);
         let join = thread::Builder::new()
             .name("retris-cloud-sync".to_string())
             .spawn(move || {
-                let mut worker = CloudSyncWorker::new(sync_cfg);
+                let mut worker = CloudSyncWorker::new_with_scan_interval(
+                    sync_cfg,
+                    scan_interval_secs,
+                    base_scan,
+                );
                 let mut latest: Option<CloudSyncSnapshot> = None;
                 let mut next_sync_at = unix_now();
 
@@ -413,13 +657,21 @@ impl CloudSyncHandle {
                     let now = unix_now();
                     if now >= next_sync_at {
                         if let Some(ref snap) = latest {
+                            worker.policy_pull_tick(now);
                             let outcome = worker.sync_tick(snap, now);
                             let ts = format_rfc3339_utc(i64::try_from(now).unwrap_or(0))
                                 .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string());
                             if let Some(line) = format_cloud_sync_event_jsonl(&ts, &outcome) {
                                 eprintln!("{line}");
                             }
-                            next_sync_at = now.saturating_add(worker.next_delay_secs());
+                            let delay = if worker.next_delay_secs()
+                                > retris_core::cloud::DEFAULT_HEARTBEAT_SECS
+                            {
+                                worker.next_delay_secs()
+                            } else {
+                                worker.effective_sync_interval_secs()
+                            };
+                            next_sync_at = now.saturating_add(delay);
                         } else {
                             next_sync_at = now.saturating_add(5);
                         }
@@ -534,6 +786,8 @@ mod tests {
             curl_path: stub,
             timeout_secs: 15,
             allow_localhost: true,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         };
         let mut worker = CloudSyncWorker::new(cfg);
         assert_eq!(
@@ -566,9 +820,12 @@ mod tests {
             cloud_sync_curl_path: None,
             cloud_sync_timeout_secs: 15,
             cloud_sync_allow_localhost: false,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         };
         let shutdown = Arc::new(AtomicBool::new(false));
-        assert!(CloudSyncHandle::start(&daemon_cfg, shutdown).is_none());
+        let scan_interval = Arc::new(AtomicU64::new(30));
+        assert!(CloudSyncHandle::start(&daemon_cfg, shutdown, scan_interval).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -593,6 +850,8 @@ mod tests {
             curl_path: stub,
             timeout_secs: 15,
             allow_localhost: true,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         });
         let snap = sample_snapshot(2);
         let out1 = worker.sync_tick(&snap, 1_700_000_000);
@@ -642,6 +901,8 @@ mod tests {
             curl_path: stub,
             timeout_secs: 15,
             allow_localhost: true,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         });
 
         let d1 = worker.sync_tick(&sample_snapshot(1), 1_700_000_000);
@@ -688,6 +949,8 @@ mod tests {
             curl_path: stub,
             timeout_secs: 15,
             allow_localhost: true,
+            allow_remote_policy: false,
+            policy_signing_public_keys: Vec::new(),
         });
         let out = worker.sync_tick(&sample_snapshot(1), 1_700_000_000);
         assert_eq!(out, CloudSyncOutcome::Revoked { http_status: 401 });
@@ -715,5 +978,87 @@ mod tests {
         .expect("jsonl");
         assert!(ev.contains("\"event_type\":\"cloud_sync_deferred\""));
         assert!(!ev.contains(TEST_SECRET));
+    }
+
+    #[test]
+    fn policy_pull_applies_signed_bundle_handles_expiry_rollback_and_oversized() {
+        let dir = temp_dir("policy-pull");
+        enroll_dir(&dir);
+
+        // Shared golden vector signed bundle (rev 1, valid 2026-12-22..2026-12-29)
+        const GOLDEN_PUB: &str = "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664";
+        const GOLDEN_BUNDLE: &str = r#"{"schema_version":1,"policy_id":"11111111-1111-4111-8111-111111111111","tenant_id":"22222222-2222-4222-8222-222222222222","target_host_id":null,"revision":1,"key_id":"golden-test-key-1","issued_at_utc":"2026-12-22T12:00:00Z","expires_at_utc":"2026-12-29T12:00:00Z","payload":{"scan_interval_secs":60,"cloud_sync_interval_secs":180,"cloud_sync_timeout_secs":20},"signature_ed25519_hex":"c2549eb3e17e4743b6d83277155e683a5f106fd4dcb6050afa7f7b50b793796de3bb332f8b39f5169cf0fab621f21676e6dbf2da23729f34c2cebba52e22260f"}"#;
+        const NOW_VALID: u64 = 1_797_940_800; // 2026-12-22T12:00:00Z
+        const NOW_EXPIRED: u64 = 1_798_545_601; // 2026-12-29T12:00:01Z
+
+        let stub = write_stub_curl(
+            &dir,
+            "curl-policy.sh",
+            &format!("printf '%s\\n200' '{GOLDEN_BUNDLE}'"),
+        );
+        let scan_atomic = Arc::new(AtomicU64::new(30));
+        let mut worker = CloudSyncWorker::new_with_scan_interval(
+            CloudSyncConfig {
+                enabled: true,
+                state_dir: Some(dir.clone()),
+                interval_secs: 300,
+                curl_path: stub,
+                timeout_secs: 15,
+                allow_localhost: true,
+                allow_remote_policy: true,
+                policy_signing_public_keys: vec![GOLDEN_PUB.to_string()],
+            },
+            scan_atomic.clone(),
+            30,
+        );
+
+        worker.policy_pull_tick(NOW_VALID);
+        assert_eq!(scan_atomic.load(Ordering::Relaxed), 60);
+        assert_eq!(worker.effective_sync_interval_secs(), 180);
+        assert_eq!(worker.effective_sync_timeout_secs(), 20);
+
+        // Offline active expiry reverts in-memory tuning to DaemonConfig defaults
+        let stub_204 = write_stub_curl(&dir, "curl-204.sh", "printf '\\n204'");
+        worker.config.curl_path = stub_204.clone();
+        worker.policy_pull_tick(NOW_EXPIRED);
+        assert_eq!(scan_atomic.load(Ordering::Relaxed), 30);
+        assert_eq!(worker.effective_sync_interval_secs(), 300);
+        assert_eq!(worker.effective_sync_timeout_secs(), 15);
+
+        // Offline CLI rollback bumps min_accepted_revision to 2; next tick stays at defaults
+        let rolled = retris_core::cloud::rollback_local_policy(&dir, NOW_VALID as i64 + 60)
+            .expect("rollback");
+        assert_eq!(rolled.active_revision, 0);
+        assert_eq!(rolled.min_accepted_revision, 2);
+        worker.policy_pull_tick(NOW_VALID + 65);
+        assert_eq!(scan_atomic.load(Ordering::Relaxed), 30);
+
+        // Oversized chunked response (exit 0) and exit 63 both fail closed without panic
+        let big = "x".repeat(20_000);
+        let stub_big = write_stub_curl(&dir, "curl-big.sh", &format!("printf '{big}\\n200'"));
+        let res_big = invoke_curl_get(
+            &stub_big,
+            "https://127.0.0.1:8443/v1/agent/policy",
+            5,
+            TEST_HOST_ID,
+            NOW_VALID,
+            &"0".repeat(32),
+            &"0".repeat(64),
+        );
+        assert!(res_big.is_err());
+
+        let stub_63 = write_stub_curl(&dir, "curl-63.sh", "exit 63");
+        let res_63 = invoke_curl_get(
+            &stub_63,
+            "https://127.0.0.1:8443/v1/agent/policy",
+            5,
+            TEST_HOST_ID,
+            NOW_VALID,
+            &"0".repeat(32),
+            &"0".repeat(64),
+        );
+        assert_eq!(res_63.expect_err("exit 63").message(), "bundle_too_large");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
