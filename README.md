@@ -1,16 +1,49 @@
-# retris
+# Retris
 
-Open-source Linux-first security agent and local security engine for Retris.
+Local Linux server security visibility. Find listening services, suspicious SSH
+authentication failures, and hardening or package risks on your own machine.
+The local checks run without a Retris account or a separate Retris server.
 
-> This repository contains a Rust workspace with a shared core library,
-> a continuous monitoring daemon, and a CLI binary. The CLI implements
-> three read-only detection reports: SSH brute-force detection (TASK-005),
-> host-exposure inventory (TASK-007), and host-exposure summary (TASK-008).
-> The daemon (TASK-009, TASK-010) performs periodic scanning of listening
-> and outbound connections, tracks connection open/close deltas, evaluates
-> policy rules, and emits JSONL events for SIEM integration. No protection,
-> firewall, vulnerability, remediation, scoring, or AI behaviour — those
-> belong to later roadmap phases.
+> **Early beta candidate.** Use on a test or development host first. Retris
+> reports observations and coverage limits, not a guarantee of security.
+> A local socket binding does not prove that a service is Internet-reachable.
+> Automatic changes, privileged operations, cloud enrollment and the future
+> local web dashboard are not part of the read-only quickstart.
+
+## Quickstart — source build, read-only checks
+
+Use a trusted Rust toolchain and an explicitly reviewed source revision.
+Until a verified release exists, this source build is for development testing
+only; it is not a signed release artifact. On Fedora/RPM hosts, start as an
+ordinary user; do not use sudo for these steps.
+
+```sh
+cargo build --locked -p retris-cli --release
+./target/release/retris-cli --version
+./target/release/retris-cli --help
+./target/release/retris-cli report-host-exposure-summary --top 10
+```
+
+For a readable, operator-selected SSH authentication log:
+
+```sh
+./target/release/retris-cli detect-ssh-brute-force --log /path/to/auth.log
+```
+
+The SSH report currently counts failed-password events from IPv4 sources,
+without a time window. If a file is unreadable or evidence is missing, do not
+treat that as a clean security result. Do not relax log permissions for Retris.
+Run additional local checks only as documented below. The vulnerability report
+requires a trusted, current advisory bundle for Fedora/RPM; no feed is
+automatically enrolled by this quickstart.
+
+Uninstall the source-built CLI by removing the binary you built; the commands
+above create no installed service, account, or daemon. Do not send server logs,
+tokens, credentials or raw reports to public issues. See [Security policy](SECURITY.md)
+for private vulnerability reporting.
+
+Retris is dual-licensed under the [MIT License](LICENSE-MIT) or the
+[Apache License, Version 2.0](LICENSE-APACHE), at your option.
 
 ## Workspace layout
 
