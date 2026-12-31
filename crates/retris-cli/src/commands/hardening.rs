@@ -238,38 +238,22 @@ pub fn run_report_hardening(args: &HardeningArgs) -> Result<String> {
 mod tests {
     use super::*;
     use retris_core::ErrorKind;
-    use std::fs::{self, File};
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static STUB_SEQ: AtomicU64 = AtomicU64::new(0);
 
     struct StubGuard {
         path: PathBuf,
     }
 
-    impl Drop for StubGuard {
-        fn drop(&mut self) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-
-    fn write_stub_script(body: &str) -> StubGuard {
-        let id = STUB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "retris-hardening-stub-{}-{id}.sh",
-            std::process::id()
-        ));
-        let mut f = File::create(&path).expect("create stub script");
-        f.write_all(body.as_bytes()).expect("write stub script");
-        f.sync_all().expect("sync stub script");
-        drop(f);
-        let mut perms = fs::metadata(&path).expect("metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&path, perms).expect("chmod 755");
-        StubGuard { path }
+    fn static_stub(name: &str) -> StubGuard {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hardening")
+            .join(name);
+        assert!(
+            source.is_file(),
+            "missing static stub: {}",
+            source.display()
+        );
+        StubGuard { path: source }
     }
 
     #[test]
@@ -336,28 +320,7 @@ mod tests {
     #[test]
     fn stub_verifies_env_clear_argv_and_text_json_parity() {
         std::env::set_var("RETRIS_HARDENING_LEAK_CHECK", "should_not_exist");
-        let stub = write_stub_script(
-            r#"#!/bin/sh
-if [ -n "${RETRIS_HARDENING_LEAK_CHECK:-}" ]; then
-  echo "env leaked" >&2
-  exit 9
-fi
-case "$*" in
-  "security --no-pager --json=short")
-    printf '[{"unit":"z.service","exposure":"9.0","predicate":"UNSAFE"},{"unit":"a.service","exposure":"1.0","predicate":"OK"}]\n'
-    exit 0
-    ;;
-  "security --no-pager -- sshd.service")
-    printf 'Overall exposure level for sshd.service: 2.5 OK\n'
-    exit 0
-    ;;
-  *)
-    echo "bad argv: $*" >&2
-    exit 8
-    ;;
-esac
-"#,
-        );
+        let stub = static_stub("parity.sh");
 
         let all_json = run_report_hardening(&HardeningArgs {
             unit: None,
@@ -399,7 +362,7 @@ esac
 
     #[test]
     fn stub_nonzero_exit_and_timeout_fail_closed() {
-        let failing = write_stub_script("#!/bin/sh\nexit 1\n");
+        let failing = static_stub("nonzero.sh");
         let err = run_report_hardening(&HardeningArgs {
             unit: None,
             top: None,
@@ -410,7 +373,7 @@ esac
         .expect_err("non-zero stub must fail");
         assert_eq!(err.kind(), ErrorKind::Internal);
 
-        let slow = write_stub_script("#!/bin/sh\nsleep 5\n");
+        let slow = static_stub("slow.sh");
         let err = run_report_hardening(&HardeningArgs {
             unit: None,
             top: None,
