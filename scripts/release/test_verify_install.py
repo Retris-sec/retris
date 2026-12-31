@@ -58,13 +58,35 @@ class VerifyInstallTests(unittest.TestCase):
 
     def test_preexisting_binary_preserved_without_share_tree(self):
         prefix = self.tmp / "collision"
-        (prefix / "bin").mkdir(parents=True)
+        prefix.mkdir(mode=0o700)
+        (prefix / "bin").mkdir(mode=0o700)
         original = b"unrelated"
         (prefix / "bin" / "retris-cli").write_bytes(original)
-        with self.assertRaises(vi.VerifyError):
+        with self.assertRaisesRegex(vi.VerifyError, "install target already exists"):
             vi.install_verified(prefix, {"bin/retris-cli": b"one", "bin/retrisd": b"two"})
         self.assertEqual((prefix / "bin" / "retris-cli").read_bytes(), original)
         self.assertFalse((prefix / "share").exists())
+
+    def test_status_ok_accepts_utf8_goodsig_and_sha512(self):
+        status = b"\n".join([
+            b"[GNUPG:] NEWSIG",
+            "[GNUPG:] GOODSIG 1234 Caf\u00e9 \u2603".encode("utf-8"),
+            b"[GNUPG:] VALIDSIG ABCDEF 19700101 0 4 0 1 0 10 0",
+            b"[GNUPG:] TRUST_UNDEFINED",
+        ])
+        vi._status_ok(status, "ABCDEF")
+
+    def test_status_ok_rejects_bad_hash_and_bad_statuses(self):
+        for line in (
+            b"[GNUPG:] VALIDSIG ABCDEF 19700101 0 4 0 1 2 0",
+            b"[GNUPG:] KEYREVOKED ABCDEF",
+            b"[GNUPG:] KEYEXPIRED ABCDEF",
+            b"[GNUPG:] SOMETHING_UNKNOWN",
+        ):
+            with self.assertRaises(vi.VerifyError):
+                vi._status_ok(b"[GNUPG:] NEWSIG\n" + line, "ABCDEF")
+        with self.assertRaises(UnicodeDecodeError):
+            vi._status_ok(b"[GNUPG:] NEWSIG\n\xff", "ABCDEF")
 
     def test_uninstall_rejects_fifo_state_without_blocking(self):
         prefix = self.tmp / "fifo-prefix"

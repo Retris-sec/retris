@@ -42,7 +42,7 @@ def parse_manifest(data: bytes, expected: str) -> str:
     return parts[0]
 
 def _status_ok(status: bytes, fingerprint: str) -> None:
-    lines = status.decode("ascii", "strict").splitlines()
+    lines = status.decode("utf-8", "strict").splitlines()
     valid = []
     allowed = {"NEWSIG", "KEY_CONSIDERED", "SIG_ID", "GOODSIG", "VALIDSIG", "TRUST_UNDEFINED", "TRUST_NEVER", "TRUST_MARGINAL", "TRUST_FULLY", "TRUST_ULTIMATE", "NOTATION"}
     bad = {"BADSIG", "ERRSIG", "NO_PUBKEY", "REVKEYSIG", "EXPSIG", "EXPKEYSIG", "SIGEXPIRED", "KEYEXPIRED", "KEYREVOKED", "REVKEYSIG", "FAILURE", "BADMASC", "BADARMOR"}
@@ -69,8 +69,8 @@ def verify_signature(manifest: pathlib.Path, signature: pathlib.Path, key: pathl
         pubs = [i for i, x in enumerate(records) if x.startswith("pub:")]
         if shown.returncode or len(pubs) != 1 or any(x.startswith(("sec:", "ssb:", "sub:")) for x in records): raise VerifyError("key must contain exactly one public primary")
         pub = records[pubs[0]].split(":")
-        if len(pub) < 10 or pub[0] != "pub": raise VerifyError("malformed public key record")
-        if any(flag in pub[1] for flag in "rdeq"): raise VerifyError("key is revoked, expired, disabled, or invalid")
+        if len(pub) <= 11 or pub[0] != "pub": raise VerifyError("malformed public key record")
+        if any(flag in pub[1] for flag in "rdei") or "D" in pub[11]: raise VerifyError("key is revoked, expired, disabled, or invalid")
         if pubs[0] + 1 >= len(records) or not records[pubs[0] + 1].startswith("fpr:"): raise VerifyError("missing primary fingerprint")
         fpr = records[pubs[0] + 1].split(":")
         if len(fpr) < 10 or fpr[9].upper() != fingerprint.upper(): raise VerifyError("public key fingerprint mismatch")
@@ -87,7 +87,7 @@ def verify_signature(manifest: pathlib.Path, signature: pathlib.Path, key: pathl
             _status_ok(p.stdout, fingerprint)
             if p.returncode: raise VerifyError("GPG verification failed")
         finally:
-            subprocess.run([gpgconf, "--no-autostart", "--homedir", str(home), "--kill", "gpg-agent"], env=env, capture_output=True)
+            subprocess.run([gpgconf, "--homedir", str(home), "--kill", "gpg-agent"], env=env, capture_output=True)
 
 def parse_archive(data: bytes) -> dict[str, bytes]:
     try:

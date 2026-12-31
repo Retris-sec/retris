@@ -179,7 +179,7 @@ def package(output: pathlib.Path) -> None:
     cargo_home = pathlib.Path(os.environ.get("CARGO_HOME", pathlib.Path.home()/".cargo")).resolve()
     rustup_home = pathlib.Path(os.environ.get("RUSTUP_HOME", pathlib.Path.home()/".rustup")).resolve()
     sysroot = pathlib.Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()).resolve()
-    flags = [f"--remap-path-prefix={p}={dst}" for p,dst in sorted(((ROOT,"/src"),(cargo_home,"/cargo"),(rustup_home,"/rustup"),(sysroot,"/rustc")), key=lambda x: len(str(x[0])), reverse=True)]
+    flags = [f"--remap-path-prefix={p}={dst}" for p,dst in sorted(((ROOT,"/src"),(cargo_home,"/cargo"),(rustup_home,"/rustup"),(sysroot,"/rustc")), key=lambda x: len(str(x[0])))]
     env = dict(os.environ); env.pop("RUSTFLAGS", None); env.pop("CARGO_ENCODED_RUSTFLAGS", None); env.update({"CARGO_NET_OFFLINE": "true", "SOURCE_DATE_EPOCH": "0", "LC_ALL": "C", "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)})
     if env.get("CARGO_BUILD_TARGET") and env["CARGO_BUILD_TARGET"] != TARGET_TRIPLE:
         fail("CARGO_BUILD_TARGET conflicts with packaging target")

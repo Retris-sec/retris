@@ -53,8 +53,8 @@ installation prefix. These commands do not launch a daemon or retrieve keys auto
 optional `RETRIS_TEST_FIXTURE` is only an external signed integration fixture,
 not a trust instruction.
 
-This beta accepts a dedicated primary signing key only, with no signing
-subkeys. GPG status is allowlisted and rejects expired, revoked, and weak
+This beta accepts a dedicated primary signing key only, with no subkeys
+of any kind. GPG status is allowlisted and rejects expired, revoked, and weak
 signatures. Filesystem traversal uses directory handles and refuses unsafe
 ancestors, symlinks, collisions, and modified files. Same-UID privileged
 interference and crash-time atomicity are not guaranteed; rollback is best
