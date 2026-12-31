@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """Verify a signed Retris package and perform a deliberately narrow rootless install."""
 from __future__ import annotations
-import argparse, hashlib, io, json, os, pathlib, shutil, stat, subprocess, sys, tarfile, tempfile
+import argparse, gzip, hashlib, io, json, os, pathlib, stat, subprocess, sys, tarfile, tempfile, zlib
+from contextlib import ExitStack, contextmanager
 
 BINARIES = ("retris-cli", "retrisd")
 FIXED = {"bin/retris-cli", "bin/retrisd", "share/retris/LICENSE-MIT", "share/retris/LICENSE-APACHE",
          "share/retris/NOTICE-INVENTORY.json", "share/retris/sbom.spdx.json", "share/retris/BINARY-SHA256SUMS"}
-MAX_ARCHIVE = 32 * 1024 * 1024
+MAX_EXPANDED = 64 * 1024 * 1024
 MAX_MEMBER = 16 * 1024 * 1024
 MAX_MEMBERS = 10000
-MAX_NOTICE_TOTAL = 64 * 1024 * 1024
 ARCHIVE_NAME = "retris-cli-beta-x86_64.tar.gz"
 NOTICE_ROOT = "share/retris/notices/"
 
 class VerifyError(ValueError): pass
 
-def _read_regular(path: pathlib.Path, limit: int = MAX_ARCHIVE) -> bytes:
+def _read_regular(path: pathlib.Path, limit: int = MAX_EXPANDED) -> bytes:
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
     try:
         st = os.fstat(fd)
@@ -42,15 +42,16 @@ def parse_manifest(data: bytes, expected: str) -> str:
     return parts[0]
 
 def _status_ok(status: bytes, fingerprint: str) -> None:
-    lines = status.decode("utf-8", "replace").splitlines()
+    lines = status.decode("ascii", "strict").splitlines()
     valid = []
-    bad = ("BADSIG", "ERRSIG", "NO_PUBKEY", "REVKEYSIG", "EXPSIG", "EXPKEYSIG", "FAILURE")
+    allowed = {"NEWSIG", "KEY_CONSIDERED", "SIG_ID", "GOODSIG", "VALIDSIG", "TRUST_UNDEFINED", "TRUST_NEVER", "TRUST_MARGINAL", "TRUST_FULLY", "TRUST_ULTIMATE", "NOTATION"}
+    bad = {"BADSIG", "ERRSIG", "NO_PUBKEY", "REVKEYSIG", "EXPSIG", "EXPKEYSIG", "SIGEXPIRED", "KEYEXPIRED", "KEYREVOKED", "REVKEYSIG", "FAILURE", "BADMASC", "BADARMOR"}
     for line in lines:
-        if not line.startswith("[GNUPG:] "): continue
+        if not line.startswith("[GNUPG:] "): raise VerifyError("unexpected GPG output")
         fields = line[len("[GNUPG:] "):].split()
-        if fields and fields[0] in bad: raise VerifyError("invalid GPG signature status")
+        if not fields or fields[0] in bad or fields[0] not in allowed: raise VerifyError("unknown or invalid GPG signature status")
         if fields and fields[0] == "VALIDSIG" and len(fields) >= 2: valid.append(fields)
-    if len(valid) != 1 or valid[0][1].upper() != fingerprint.upper():
+    if len(valid) != 1 or valid[0][1].upper() != fingerprint.upper() or len(valid[0]) < 10 or valid[0][8] not in {"8", "9", "10"}:
         raise VerifyError("signature signer does not match requested primary fingerprint")
 
 def verify_signature(manifest: pathlib.Path, signature: pathlib.Path, key: pathlib.Path, fingerprint: str) -> None:
@@ -58,15 +59,18 @@ def verify_signature(manifest: pathlib.Path, signature: pathlib.Path, key: pathl
     with tempfile.TemporaryDirectory(prefix="retris-gpg-", dir=pathlib.Path(tempfile.gettempdir())) as td:
         home = pathlib.Path(td); os.chmod(home, 0o700)
         env = dict(os.environ); env["GNUPGHOME"] = str(home)
-        staged = {"manifest": _read_regular(manifest, 1024), "signature": _read_regular(signature, MAX_MEMBER), "key": _read_regular(key, MAX_MEMBER)}
+        staged = {"manifest": _read_regular(manifest, 1024), "signature": _read_regular(signature, 1024 * 1024), "key": _read_regular(key, 1024 * 1024)}
         for name, data in staged.items(): (home / name).write_bytes(data)
-        base = ["gpg", "--no-options", "--homedir", str(home), "--batch", "--no-auto-key-retrieve", "--no-auto-check-trustdb", "--no-autostart"]
+        gpg, gpgconf = "/usr/bin/gpg", "/usr/bin/gpgconf"
+        if not pathlib.Path(gpg).is_file() or not pathlib.Path(gpgconf).is_file(): raise VerifyError("trusted system GPG paths required")
+        base = [gpg, "--no-options", "--homedir", str(home), "--batch", "--no-auto-key-retrieve", "--no-auto-check-trustdb", "--no-autostart", "--weak-digest", "SHA1"]
         shown = subprocess.run(base + ["--show-keys", "--with-colons", str(home / "key")], env=env, capture_output=True)
         records = shown.stdout.decode("utf-8", "replace").splitlines()
         pubs = [i for i, x in enumerate(records) if x.startswith("pub:")]
-        if shown.returncode or len(pubs) != 1 or any(x.startswith(("sec:", "ssb:")) for x in records): raise VerifyError("key must contain exactly one public primary")
+        if shown.returncode or len(pubs) != 1 or any(x.startswith(("sec:", "ssb:", "sub:")) for x in records): raise VerifyError("key must contain exactly one public primary")
         pub = records[pubs[0]].split(":")
         if len(pub) < 10 or pub[0] != "pub": raise VerifyError("malformed public key record")
+        if any(flag in pub[1] for flag in "rdeq"): raise VerifyError("key is revoked, expired, disabled, or invalid")
         if pubs[0] + 1 >= len(records) or not records[pubs[0] + 1].startswith("fpr:"): raise VerifyError("missing primary fingerprint")
         fpr = records[pubs[0] + 1].split(":")
         if len(fpr) < 10 or fpr[9].upper() != fingerprint.upper(): raise VerifyError("public key fingerprint mismatch")
@@ -78,14 +82,20 @@ def verify_signature(manifest: pathlib.Path, signature: pathlib.Path, key: pathl
         listed_pubs = [i for i, x in enumerate(listed_records) if x.startswith("pub:")]
         listed_fprs = [x.split(":") for x in listed_records if x.startswith("fpr:")]
         if len(listed_pubs) != 1 or len(listed_fprs) != 1 or len(listed_fprs[0]) < 10 or listed_fprs[0][9].upper() != fingerprint.upper(): raise VerifyError("imported key set mismatch")
-        p = subprocess.run(base + ["--status-fd", "1", "--verify", str(home / "signature"), str(home / "manifest")], env=env, capture_output=True)
-        _status_ok(p.stdout, fingerprint)
-        if p.returncode: raise VerifyError("GPG verification failed")
-        subprocess.run(["gpgconf", "--homedir", str(home), "--kill", "gpg-agent"], env=env, capture_output=True)
+        try:
+            p = subprocess.run(base + ["--status-fd", "1", "--verify", str(home / "signature"), str(home / "manifest")], env=env, capture_output=True)
+            _status_ok(p.stdout, fingerprint)
+            if p.returncode: raise VerifyError("GPG verification failed")
+        finally:
+            subprocess.run([gpgconf, "--no-autostart", "--homedir", str(home), "--kill", "gpg-agent"], env=env, capture_output=True)
 
 def parse_archive(data: bytes) -> dict[str, bytes]:
-    if len(data) > MAX_ARCHIVE: raise VerifyError("archive too large")
-    try: archive = tarfile.open(fileobj=__import__('io').BytesIO(data), mode="r:gz")
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(data), mode="rb") as gz:
+            expanded = gz.read(MAX_EXPANDED + 1)
+    except (OSError, EOFError, zlib.error) as e: raise VerifyError("invalid gzip archive") from e
+    if len(expanded) > MAX_EXPANDED: raise VerifyError("archive expanded size exceeded")
+    try: archive = tarfile.open(fileobj=io.BytesIO(expanded), mode="r:")
     except (tarfile.TarError, OSError) as e: raise VerifyError("invalid archive") from e
     out = {}; inventory = None
     with archive:
@@ -101,7 +111,7 @@ def parse_archive(data: bytes) -> dict[str, bytes]:
             if f is None: raise VerifyError("unreadable member")
             data = f.read(MAX_MEMBER + 1)
             out[m.name] = data; total += len(data)
-            if total > MAX_ARCHIVE: raise VerifyError("archive expanded size exceeded")
+            if total > MAX_EXPANDED: raise VerifyError("archive expanded size exceeded")
             if len(out[m.name]) != m.size: raise VerifyError("member size mismatch")
         if not FIXED <= out.keys(): raise VerifyError("missing fixed member")
         try:
@@ -120,7 +130,7 @@ def parse_archive(data: bytes) -> dict[str, bytes]:
                 path = NOTICE_ROOT + rel
                 if path in notice_paths or path not in out or path in FIXED: raise VerifyError("invalid notice inventory")
                 notice_paths.add(path)
-                if not isinstance(notice["size"], int) or not isinstance(notice["sha256"], str) or len(notice["sha256"]) != 64 or notice["size"] != len(out[path]) or notice["sha256"] != hashlib.sha256(out[path]).hexdigest(): raise VerifyError("notice hash mismatch")
+                if isinstance(notice["size"], bool) or not isinstance(notice["size"], int) or notice["size"] > 1024*1024 or not isinstance(notice["sha256"], str) or len(notice["sha256"]) != 64 or notice["size"] != len(out[path]) or notice["sha256"] != hashlib.sha256(out[path]).hexdigest(): raise VerifyError("notice hash mismatch")
         if set(out) != FIXED | notice_paths: raise VerifyError("unexpected archive member")
         sums = out["share/retris/BINARY-SHA256SUMS"].decode("ascii").splitlines(keepends=True)
         if len(sums) != 2 or any(not x.endswith("\n") for x in sums): raise VerifyError("binary manifest must contain two lines")
@@ -141,67 +151,120 @@ def verify(archive: pathlib.Path, sums: pathlib.Path, signature: pathlib.Path, k
     if hashlib.sha256(data).hexdigest() != expected: raise VerifyError("archive checksum mismatch")
     return parse_archive(data)
 
-def _safe_prefix(prefix: pathlib.Path, create: bool = True) -> pathlib.Path:
-    prefix = pathlib.Path(prefix).expanduser().absolute()
-    if os.geteuid() == 0: raise VerifyError("root installation refused")
-    probe = prefix
-    while probe != probe.parent:
-        try: st = probe.lstat()
-        except FileNotFoundError: pass
-        else:
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode): raise VerifyError("unsafe prefix path")
-        probe = probe.parent
-    if not prefix.exists():
-        if not create: raise VerifyError("prefix missing")
-        prefix.mkdir(parents=True, exist_ok=True)
-    st = prefix.lstat()
-    if st.st_uid != os.getuid() or not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode): raise VerifyError("unsafe prefix owner")
-    if st.st_mode & 0o022: raise VerifyError("prefix is writable by another user")
-    return prefix
+@contextmanager
+def managed_tree(prefix: pathlib.Path, create: bool):
+    if os.getuid() == 0 or os.geteuid() == 0:
+        raise VerifyError("root installation refused")
+    p = pathlib.Path(prefix).expanduser()
+    if not p.is_absolute():
+        p = pathlib.Path.cwd() / p
+    if len(p.parts) < 2 or p.parts[0] != "/" or ".." in p.parts:
+        raise VerifyError("unsafe prefix")
+    uid = os.getuid()
+    created = []
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        root = os.open("/", flags)
+        stack.callback(os.close, root)
+        def child(parent, name, managed):
+            try:
+                fd = os.open(name, flags, dir_fd=parent)
+            except FileNotFoundError:
+                if not create:
+                    raise VerifyError("managed directory missing")
+                os.mkdir(name, 0o700, dir_fd=parent)
+                created.append((parent, name))
+                fd = os.open(name, flags, dir_fd=parent)
+            except OSError as exc:
+                raise VerifyError("unsafe directory") from exc
+            stack.callback(os.close, fd)
+            st = os.fstat(fd)
+            allowed = (st.st_uid == uid and not st.st_mode & 0o022) if managed else (
+                st.st_uid in (0, uid) and (not st.st_mode & 0o022 or
+                (st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX))))
+            if not allowed:
+                raise VerifyError("unsafe directory owner or permissions")
+            return fd
+        try:
+            parent = root
+            for index, name in enumerate(p.parts[1:]):
+                parent = child(parent, name, index == len(p.parts) - 2)
+            bindir = child(parent, "bin", True)
+            share = child(parent, "share", True)
+            retris = child(share, "retris", True)
+            yield bindir, retris
+        except BaseException:
+            for parent, name in reversed(created):
+                try:
+                    os.rmdir(name, dir_fd=parent)
+                except OSError:
+                    pass
+            raise
 
-def _managed_dir(path: pathlib.Path, create: bool = True) -> None:
-    if path.exists() or path.is_symlink():
-        st = path.lstat()
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid(): raise VerifyError("unsafe managed directory")
-        if st.st_mode & 0o022: raise VerifyError("unsafe managed directory permissions")
-    elif create: path.mkdir(mode=0o700)
-    else: raise VerifyError("managed directory missing")
+def _absent(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    raise VerifyError("install target already exists")
 
 def install_verified(prefix: pathlib.Path, files: dict[str, bytes]) -> None:
-    prefix = _safe_prefix(prefix, True); bindir = prefix / "bin"; shared = prefix / "share"; retris = shared / "retris"; state = retris / ".install-state.json"
-    _managed_dir(bindir); _managed_dir(shared); _managed_dir(retris)
-    if state.exists() or state.is_symlink() or any((bindir / n).exists() or (bindir / n).is_symlink() for n in BINARIES): raise VerifyError("install target already exists")
-    made = []
-    try:
+    with managed_tree(prefix, True) as (bindir, retris):
+        state_name = ".install-state.json"
         for name in BINARIES:
-            path = bindir / name; fd = os.open(path, os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0), 0o755)
-            made.append(path)
-            try:
-                with os.fdopen(fd, "wb") as f: f.write(files["bin/"+name]); f.flush(); os.fsync(f.fileno())
-            except Exception: raise
-        fd = os.open(state, os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0), 0o600)
-        made.append(state)
-        with os.fdopen(fd, "w") as f: json.dump({n: hashlib.sha256(files["bin/"+n]).hexdigest() for n in BINARIES}, f, sort_keys=True); f.flush(); os.fsync(f.fileno())
-    except Exception:
-        for p in made:
-            try: p.unlink()
-            except OSError: pass
-        raise
+            _absent(bindir, name)
+        _absent(retris, state_name)
+        made = []
+        def write(parent, name, data, mode):
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=parent)
+            made.append((parent, name))
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+        try:
+            for name in BINARIES:
+                write(bindir, name, files["bin/" + name], 0o755)
+            records = {n: hashlib.sha256(files["bin/" + n]).hexdigest() for n in BINARIES}
+            write(retris, state_name, json.dumps(records, sort_keys=True).encode("utf-8"), 0o600)
+        except BaseException:
+            for parent, name in reversed(made):
+                try:
+                    os.unlink(name, dir_fd=parent)
+                except OSError:
+                    pass
+            raise
+
+def _read_managed(parent, name, limit, state=False):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except OSError as exc:
+        raise VerifyError("managed file missing or unsafe") from exc
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > limit:
+            raise VerifyError("unsafe managed file")
+        if (state and st.st_mode & 0o077) or (not state and (st.st_mode & 0o022 or not st.st_mode & 0o100)):
+            raise VerifyError("unsafe managed file permissions")
+        data = f.read(limit + 1)
+        if len(data) > limit:
+            raise VerifyError("managed file too large")
+        return data
 
 def uninstall(prefix: pathlib.Path) -> None:
-    prefix = _safe_prefix(prefix, False); bindir = prefix / "bin"; retris = prefix / "share/retris"; state = retris / ".install-state.json"
-    for d in (bindir, prefix / "share", retris): _managed_dir(d, create=False)
-    if not state.is_file() or state.is_symlink(): raise VerifyError("install state missing or unsafe")
-    sst = state.lstat()
-    if sst.st_uid != os.getuid() or sst.st_mode & 0o077 or not stat.S_ISREG(sst.st_mode): raise VerifyError("unsafe install state")
-    records = json.loads(_read_regular(state, 4096))
-    if not isinstance(records, dict) or set(records) != set(BINARIES) or any(not isinstance(v, str) or len(v) != 64 or any(c not in "0123456789abcdef" for c in v) for v in records.values()): raise VerifyError("invalid install state")
-    paths = [prefix / "bin" / n for n in BINARIES]
-    for n, p in zip(BINARIES, paths):
-        pst = p.lstat() if p.exists() or p.is_symlink() else None
-        if pst is None or pst.st_uid != os.getuid() or not stat.S_ISREG(pst.st_mode) or not (pst.st_mode & 0o111) or p.is_symlink() or hashlib.sha256(_read_regular(p)).hexdigest() != records[n]: raise VerifyError("installed file modified or missing")
-    for p in paths: p.unlink()
-    state.unlink()
+    with managed_tree(prefix, False) as (bindir, retris):
+        state_name = ".install-state.json"
+        records = json.loads(_read_managed(retris, state_name, 4096, state=True))
+        if not isinstance(records, dict) or set(records) != set(BINARIES) or any(
+            not isinstance(v, str) or len(v) != 64 or any(c not in "0123456789abcdef" for c in v)
+            for v in records.values()):
+            raise VerifyError("invalid install state")
+        for n in BINARIES:
+            if hashlib.sha256(_read_managed(bindir, n, MAX_MEMBER)).hexdigest() != records[n]:
+                raise VerifyError("installed file modified or missing")
+        for n in BINARIES:
+            os.unlink(n, dir_fd=bindir)
+        os.unlink(state_name, dir_fd=retris)
 
 def main() -> int:
     ap = argparse.ArgumentParser(); sub = ap.add_subparsers(dest="cmd", required=True)
@@ -217,5 +280,5 @@ def main() -> int:
             files=verify(a.archive,a.sums,a.signature,a.key,a.fingerprint)
             if a.cmd == "install": install_verified(a.prefix, files)
         return 0
-    except (VerifyError, OSError, json.JSONDecodeError, subprocess.SubprocessError) as e: print(f"verify-install: {e}", file=sys.stderr); return 2
+    except (VerifyError, OSError, EOFError, zlib.error, tarfile.TarError, UnicodeDecodeError, json.JSONDecodeError, subprocess.SubprocessError) as e: print(f"verify-install: {e}", file=sys.stderr); return 2
 if __name__ == "__main__": sys.exit(main())

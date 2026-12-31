@@ -4,7 +4,8 @@ import verify_install as vi
 ROOT = pathlib.Path(__file__).parents[2]
 
 class VerifyInstallTests(unittest.TestCase):
-    def setUp(self): self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="verify-install-", dir=ROOT / "target"))
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="verify-install-"))
     def tearDown(self): shutil.rmtree(self.tmp, ignore_errors=True)
     def archive(self, extra=None):
         files = {n: b"notice" for n in vi.FIXED}; files["bin/retris-cli"] = b"cli"; files["bin/retrisd"] = b"daemon"
@@ -18,7 +19,7 @@ class VerifyInstallTests(unittest.TestCase):
         return out.getvalue()
     def test_real_install_uninstall_and_refusals(self):
         if os.geteuid() == 0: self.skipTest("root cannot exercise rootless install")
-        p=self.tmp/"prefix"; p.mkdir(); (p/"unrelated").write_text("keep"); files={"bin/retris-cli":b"one", "bin/retrisd":b"two"}
+        p=self.tmp/"prefix"; p.mkdir(mode=0o700); os.chmod(p, 0o700); (p/"unrelated").write_text("keep"); files={"bin/retris-cli":b"one", "bin/retrisd":b"two"}
         vi.install_verified(p, files)
         with self.assertRaises(vi.VerifyError): vi.install_verified(p, files)
         (p/"bin/retris-cli").write_bytes(b"changed")
@@ -28,7 +29,7 @@ class VerifyInstallTests(unittest.TestCase):
     def test_prefix_and_state_symlinks_and_absent_uninstall(self):
         if os.geteuid() == 0: self.skipTest("root cannot exercise rootless install")
         with self.assertRaises(vi.VerifyError): vi.uninstall(self.tmp/"absent")
-        p=self.tmp/"prefix"; p.mkdir(); (p/"bin").symlink_to(self.tmp/"else")
+        p=self.tmp/"prefix"; p.mkdir(mode=0o700); os.chmod(p, 0o700); (p/"bin").symlink_to(self.tmp/"else")
         with self.assertRaises(vi.VerifyError): vi.install_verified(p, {"bin/retris-cli":b"a", "bin/retrisd":b"b"})
     def test_archive_rejects_real_bad_inputs(self):
         with self.assertRaises(vi.VerifyError): vi.parse_archive(self.archive({"../escape":b"x"}))
@@ -45,5 +46,44 @@ class VerifyInstallTests(unittest.TestCase):
         env=dict(os.environ, HOME=str(self.tmp/"home"), TMPDIR=str(self.tmp/"tmp")); (self.tmp/"home").mkdir(); (self.tmp/"tmp").mkdir()
         cp=subprocess.run([sys.executable,str(ROOT/"scripts/release/verify_install.py"),"verify","--archive",str(self.tmp/"missing"),"--sums",str(self.tmp/"missing"),"--signature",str(self.tmp/"missing"),"--key",str(self.tmp/"missing"),"--fingerprint","0"*40],env=env,text=True,capture_output=True)
         self.assertEqual(cp.returncode,2); self.assertNotIn("Traceback",cp.stderr)
+    def test_install_creates_private_prefix_with_umask_0002(self):
+        old = os.umask(0o0002)
+        try:
+            prefix = self.tmp / "new-prefix"
+            vi.install_verified(prefix, {"bin/retris-cli": b"one", "bin/retrisd": b"two"})
+        finally:
+            os.umask(old)
+        self.assertEqual(prefix.stat().st_mode & 0o777, 0o700)
+        vi.uninstall(prefix)
+
+    def test_preexisting_binary_preserved_without_share_tree(self):
+        prefix = self.tmp / "collision"
+        (prefix / "bin").mkdir(parents=True)
+        original = b"unrelated"
+        (prefix / "bin" / "retris-cli").write_bytes(original)
+        with self.assertRaises(vi.VerifyError):
+            vi.install_verified(prefix, {"bin/retris-cli": b"one", "bin/retrisd": b"two"})
+        self.assertEqual((prefix / "bin" / "retris-cli").read_bytes(), original)
+        self.assertFalse((prefix / "share").exists())
+
+    def test_uninstall_rejects_fifo_state_without_blocking(self):
+        prefix = self.tmp / "fifo-prefix"
+        vi.install_verified(prefix, {"bin/retris-cli": b"one", "bin/retrisd": b"two"})
+        state = prefix / "share" / "retris" / ".install-state.json"
+        state.unlink()
+        os.mkfifo(state)
+        with self.assertRaises(vi.VerifyError):
+            vi.uninstall(prefix)
+        self.assertEqual((prefix / "bin" / "retris-cli").read_bytes(), b"one")
+        self.assertEqual((prefix / "bin" / "retrisd").read_bytes(), b"two")
+
+    @unittest.skipUnless(os.environ.get("RETRIS_TEST_FIXTURE"), "RETRIS_TEST_FIXTURE not set")
+    def test_optional_signed_fixture_and_wrong_fingerprint(self):
+        fixture = pathlib.Path(os.environ["RETRIS_TEST_FIXTURE"])
+        fingerprint = (fixture / "fingerprint.txt").read_text().strip()
+        args = [fixture / n for n in ("retris-cli-beta-x86_64.tar.gz", "SHA256SUMS", "SHA256SUMS.sig", "test-only-public.asc")]
+        vi.verify(*args, fingerprint)
+        with self.assertRaises(vi.VerifyError):
+            vi.verify(*args, "0" * 40 if fingerprint != "0" * 40 else "1" * 40)
 if __name__ == "__main__":
     result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(VerifyInstallTests)); print(f"test_count={result.testsRun}"); raise SystemExit(not result.wasSuccessful())

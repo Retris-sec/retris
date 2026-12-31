@@ -3,14 +3,19 @@
 The local-only workflow targets Linux x86_64 with glibc >= 2.39 and never
 starts the daemon, uses root, downloads dependencies, or publishes artifacts.
 
-Run `SOURCE_DATE_EPOCH=0 scripts/release/package.sh target/dist`, repeat into a
-second directory under `target/`, and compare tarballs. The command builds
+For reproducibility, run `scripts/release/package.sh target/dist` from two clean
+source trees with separate fresh Cargo target directories and compare tarballs.
+The in-tree package test checks archive determinism, not independent builds. The command builds
 explicitly for `x86_64-unknown-linux-gnu` and writes the archive and checksums
 under the requested `target/` directory.
 
 Verification and rootless installation use `scripts/release/verify-install.sh`.
-Dependencies are Python 3 and GPG.
-Every invocation requires an explicit archive, detached signature, SHA256SUMS,
+Verification and installation require Python >=3.11 and trusted system
+`/usr/bin/gpg` and `/usr/bin/gpgconf`. Packaging requires Python >=3.11,
+Cargo/Rust, and binutils (readelf).
+Packaging uses `/usr/bin/readelf`; Cargo and its toolchain must come from a
+trusted, owner-controlled build environment.
+Only `verify` and `install` require an explicit archive, detached signature, SHA256SUMS,
 public key, and exact 40-hex primary fingerprint; GPG runs with an empty,
 isolated home, no options, no key retrieval, and no trust-by-user-ID. The
 manifest is accepted only after its signature is valid, then the archive bytes,
@@ -34,15 +39,25 @@ public key only:
 ```sh
 ARTIFACTS=/srv/retris-release
 FP='OWNER_PRIMARY_FINGERPRINT_FROM_INDEPENDENT_CHANNEL'
-python3 -B scripts/release/verify_install.py verify \
+scripts/release/verify-install.sh verify \
   --archive "$ARTIFACTS/retris-cli-beta-x86_64.tar.gz" --sums "$ARTIFACTS/SHA256SUMS" \
   --signature "$ARTIFACTS/SHA256SUMS.sig" --key "$ARTIFACTS/owner-public.asc" --fingerprint "$FP"
-python3 -B scripts/release/verify_install.py install --prefix "$PWD/target/private-prefix" \
+scripts/release/verify-install.sh install --prefix "$PWD/target/private-prefix" \
   --archive "$ARTIFACTS/retris-cli-beta-x86_64.tar.gz" --sums "$ARTIFACTS/SHA256SUMS" \
   --signature "$ARTIFACTS/SHA256SUMS.sig" --key "$ARTIFACTS/owner-public.asc" --fingerprint "$FP"
-python3 -B scripts/release/verify_install.py uninstall --prefix "$PWD/target/private-prefix"
+scripts/release/verify-install.sh uninstall --prefix "$PWD/target/private-prefix"
 ```
 
-These commands do not launch a daemon or retrieve keys automatically. An
+Uninstall uses the same trusted system Python wrapper and needs only the
+installation prefix. These commands do not launch a daemon or retrieve keys automatically. An
 optional `RETRIS_TEST_FIXTURE` is only an external signed integration fixture,
 not a trust instruction.
+
+This beta accepts a dedicated primary signing key only, with no signing
+subkeys. GPG status is allowlisted and rejects expired, revoked, and weak
+signatures. Filesystem traversal uses directory handles and refuses unsafe
+ancestors, symlinks, collisions, and modified files. Same-UID privileged
+interference and crash-time atomicity are not guaranteed; rollback is best
+effort and created directories may remain. Existing user data is preserved.
+SPDX and LICENSE files are signed carried bytes; schema checking is packaging
+evidence, not consumer validation. Uninstall is independent of verification.

@@ -1,3 +1,3 @@
 #!/bin/sh
 set -eu
-exec python3 "$(CDPATH= cd -- "$(dirname "$0")" && pwd)/verify_install.py" "$@"
+exec /usr/bin/python3 -IB "$(CDPATH= cd -- "$(dirname "$0")" && pwd)/verify_install.py" "$@"

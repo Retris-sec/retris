@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build the unsigned, deterministic Retris distribution archive."""
 from __future__ import annotations
-import argparse, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tarfile, tempfile, tomllib
+import argparse, hashlib, json, os, pathlib, shutil, stat, subprocess, sys, tarfile, tempfile, tomllib, re
 from gzip import GzipFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -35,16 +35,19 @@ def cargo_metadata() -> dict:
 
 def glibc_versions(binary: pathlib.Path) -> set[tuple[int, int]]:
     env = dict(os.environ); env["LC_ALL"] = "C"
-    p = subprocess.run(["readelf", "--version-info", str(binary)], capture_output=True,
+    readelf = "/usr/bin/readelf"
+    if not pathlib.Path(readelf).is_file(): fail("trusted /usr/bin/readelf is required")
+    p = subprocess.run([readelf, "--version-info", str(binary)], capture_output=True,
                        env=env,
                        text=True, check=True)
     import re
+    if "GLIBC_PRIVATE" in p.stdout: fail(f"{binary.name} references GLIBC_PRIVATE")
     return {(int(a), int(b)) for a, b in re.findall(r"GLIBC_(\d+)\.(\d+)", p.stdout)}
 
 def check_binary(path: pathlib.Path) -> None:
     if not regular(path): fail(f"binary is not a regular file: {path}")
     env = dict(os.environ); env["LC_ALL"] = "C"
-    header = subprocess.run(["readelf", "-h", str(path)], capture_output=True, env=env, text=True, check=True).stdout
+    header = subprocess.run(["/usr/bin/readelf", "-h", str(path)], capture_output=True, env=env, text=True, check=True).stdout
     if "Class:                             ELF64" not in header or "Machine:                           Advanced Micro Devices X86-64" not in header:
         fail(f"{path.name} is not a Linux x86_64 ELF binary")
     versions = glibc_versions(path)
@@ -71,14 +74,15 @@ def package_graph(meta: dict) -> tuple[dict, list[dict], list[dict]]:
         current = todo.pop()
         if current in seen: continue
         seen.add(current)
-        for dep in nodes[current].get("deps", []):
-            kinds = [k for k in dep.get("dep_kinds", [])
-                     if k.get("kind") in (None, "build")]
-            if not kinds: continue
-            build = any(k.get("kind") == "build" for k in kinds)
-            edges.append({"from": current, "to": dep["pkg"], "kind": "build" if build else "runtime"})
+        for dep in sorted(nodes[current].get("deps", []), key=lambda d: d["pkg"]):
+            kinds = {k.get("kind") for k in dep.get("dep_kinds", [])}
+            if not kinds.intersection({None, "build"}): continue
+            if None in kinds: edges.append({"from": current, "to": dep["pkg"], "kind": "runtime"})
+            if "build" in kinds: edges.append({"from": current, "to": dep["pkg"], "kind": "build"})
             todo.append(dep["pkg"])
-    return packages, [packages[i] for i in sorted(seen)], edges
+    edges = sorted({(e["from"], e["to"], e["kind"]) for e in edges},
+                   key=lambda e: (source_label(packages[e[0]]), source_label(packages[e[1]]), e[2]))
+    return packages, [packages[i] for i in sorted(seen)], [{"from":a,"to":b,"kind":c} for a,b,c in edges]
 
 def lock_packages() -> dict[tuple[str, str, str], dict]:
     return {(p["name"], p["version"], p.get("source") or "workspace"):
@@ -96,9 +100,12 @@ def notices_for(crate: pathlib.Path, out: pathlib.Path, label: str) -> list[dict
     with tarfile.open(crate, "r:gz") as archive:
         for member in sorted(archive.getmembers(), key=lambda x: x.name):
             base = pathlib.PurePosixPath(member.name).name.upper()
-            if not safe_member(member) or member.size > 1024 * 1024: continue
-            if not (base.startswith(("LICENSE", "NOTICE", "COPYING", "COPYRIGHT", "UNLICENSE"))): continue
-            data = archive.extractfile(member).read()
+            candidate = base.startswith(("LICENSE", "NOTICE", "COPYING", "COPYRIGHT", "UNLICENSE"))
+            if candidate and (not safe_member(member) or member.size > 1024 * 1024):
+                fail(f"unsafe or oversized notice candidate in {label}")
+            if not candidate: continue
+            data = archive.extractfile(member).read(1024 * 1024 + 1)
+            if len(data) > 1024 * 1024: fail(f"oversized notice candidate in {label}")
             rel = pathlib.PurePosixPath(label) / member.name
             destination = out / pathlib.Path(*rel.parts)
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -121,6 +128,7 @@ def write_metadata(root: pathlib.Path, meta: dict, packages: list[dict], edges: 
             item["files"] = notices_for(crate_cache(p["name"], p["version"], lp["checksum"]), notice_dir,
                                          f"{p['name']}-{p['version']}")
         inventory.append(item)
+    if sum(x["size"] for i in inventory for x in i["files"]) > 32 * 1024 * 1024: fail("notice inventory exceeds aggregate limit")
     (root / "share/retris/NOTICE-INVENTORY.json").write_text(json.dumps(inventory, sort_keys=True, separators=(",", ":")) + "\n")
     namespace_fingerprint = hashlib.sha256((digest(ROOT / "Cargo.lock") + "\n" +
                                             "\n".join(sorted(digest(binary) for binary in binaries))).encode()).hexdigest()
@@ -131,9 +139,13 @@ def write_metadata(root: pathlib.Path, meta: dict, packages: list[dict], edges: 
             "packages": [], "relationships": []}
     for p in packages:
         lp = lock.get((p["name"], p["version"], p.get("source") or "workspace"))
+        license_declared = p.get("license") or "NOASSERTION"
+        license_declared = {"MIT/Apache-2.0": "MIT OR Apache-2.0", "MIT OR Apache-2.0": "MIT OR Apache-2.0"}.get(license_declared, license_declared)
+        if "/" in license_declared: fail(f"invalid SPDX license declaration: {license_declared}")
         item = {"SPDXID": ids[p["id"]], "name": p["name"], "versionInfo": p["version"],
                 "downloadLocation": p.get("source") or "NOASSERTION", "licenseDeclared": p.get("license") or "NOASSERTION",
                 "licenseConcluded": "NOASSERTION", "filesAnalyzed": False}
+        item["licenseDeclared"] = license_declared
         if lp and lp.get("checksum"): item["checksums"] = [{"algorithm": "SHA256", "checksumValue": lp["checksum"]}]
         spdx["packages"].append(item)
     for edge in edges:
@@ -163,7 +175,12 @@ def package(output: pathlib.Path) -> None:
     if output.exists(): fail(f"output must be new: {output}")
     if target_root not in output.parents: fail(f"output must be inside {target_root}")
     output.mkdir(parents=True); root = output / "root"; (root / "bin").mkdir(parents=True); (root / "share/retris").mkdir(parents=True)
-    env = dict(os.environ); env.update({"CARGO_NET_OFFLINE": "true", "SOURCE_DATE_EPOCH": "0", "LC_ALL": "C"})
+    if os.environ.get("RUSTFLAGS") or os.environ.get("CARGO_ENCODED_RUSTFLAGS"): fail("caller Rust flags are not allowed")
+    cargo_home = pathlib.Path(os.environ.get("CARGO_HOME", pathlib.Path.home()/".cargo")).resolve()
+    rustup_home = pathlib.Path(os.environ.get("RUSTUP_HOME", pathlib.Path.home()/".rustup")).resolve()
+    sysroot = pathlib.Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()).resolve()
+    flags = [f"--remap-path-prefix={p}={dst}" for p,dst in sorted(((ROOT,"/src"),(cargo_home,"/cargo"),(rustup_home,"/rustup"),(sysroot,"/rustc")), key=lambda x: len(str(x[0])), reverse=True)]
+    env = dict(os.environ); env.pop("RUSTFLAGS", None); env.pop("CARGO_ENCODED_RUSTFLAGS", None); env.update({"CARGO_NET_OFFLINE": "true", "SOURCE_DATE_EPOCH": "0", "LC_ALL": "C", "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)})
     if env.get("CARGO_BUILD_TARGET") and env["CARGO_BUILD_TARGET"] != TARGET_TRIPLE:
         fail("CARGO_BUILD_TARGET conflicts with packaging target")
     cargo_target = pathlib.Path(env.get("CARGO_TARGET_DIR", ROOT / "target"))
