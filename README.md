@@ -138,7 +138,10 @@ YAML config and rules use the maintained `serde-saphyr` 3.2.0 parser. The
 hardening policy accepts one UTF-8 document up to 16 MiB per config or rules
 input, rejects duplicate keys, merge keys, unsupported tags, and non-finite
 numbers, and enforces finite complexity limits. Use ordinary typed YAML and
-flatten unsupported merge syntax when migrating. JSON support and the 16 KiB
+write booleans as `true` or `false` (case variants are accepted); YAML 1.1
+spellings such as `yes`, `no`, `on`, and `off` are rejected. Quoted boolean-like
+values remain strings. Flatten unsupported merge syntax when migrating. JSON
+support and the 16 KiB
 cache metadata cap remain unchanged; this policy does not guarantee compatibility with all
 historical YAML or imply blanket safe-Rust guarantees.
 

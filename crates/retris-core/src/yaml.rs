@@ -27,6 +27,7 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
 
 fn options() -> serde_saphyr::Options {
     serde_saphyr::options! {
+        strict_booleans: true,
         budget: serde_saphyr::budget! {
             max_reader_input_bytes: Some(MAX_CONFIG_YAML_BYTES),
             max_events: 2_000_000,
@@ -103,6 +104,27 @@ mod tests {
             );
         }
         assert!(from_yaml_slice::<Small>(&[0xff, 0xfe]).is_err());
+    }
+
+    #[test]
+    fn preserves_strict_boolean_lexemes_for_daemon_opt_ins() {
+        for value in ["true", "True", "TRUE", "false", "False", "FALSE"] {
+            let yaml =
+                format!("rules_path: /etc/retris/rules.yaml\nfirewall_control_enabled: {value}\n");
+            let config: crate::DaemonConfig = from_yaml_slice(yaml.as_bytes()).unwrap();
+            assert_eq!(
+                config.firewall_control_enabled,
+                value.eq_ignore_ascii_case("true")
+            );
+        }
+        for value in ["yes", "no", "on", "off"] {
+            let yaml =
+                format!("rules_path: /etc/retris/rules.yaml\nfirewall_control_enabled: {value}\n");
+            assert!(
+                from_yaml_slice::<crate::DaemonConfig>(yaml.as_bytes()).is_err(),
+                "accepted {value}"
+            );
+        }
     }
 
     #[test]

@@ -149,6 +149,28 @@ entries:
     }
 
     #[test]
+    fn enforces_strict_yaml_boolean_lexemes_for_kev() {
+        for value in ["true", "True", "TRUE", "false", "False", "FALSE"] {
+            let yaml = format!(
+                "schema_version: 1\nsource: local\ngenerated_at_utc: '2026-12-13T00:00:00Z'\nentries:\n  - cve_id: CVE-2026-0001\n    kev: {value}\n"
+            );
+            assert!(
+                parse_enrichment_bundle(yaml.as_bytes()).is_ok(),
+                "rejected {value}"
+            );
+        }
+        for value in ["yes", "on", "'true'", "1", "null"] {
+            let yaml = format!(
+                "schema_version: 1\nsource: local\ngenerated_at_utc: '2026-12-13T00:00:00Z'\nentries:\n  - cve_id: CVE-2026-0001\n    kev: {value}\n"
+            );
+            assert!(
+                parse_enrichment_bundle(yaml.as_bytes()).is_err(),
+                "accepted {value}"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_wrong_schema_version() {
         let json = br#"{
             "schema_version": 2,
