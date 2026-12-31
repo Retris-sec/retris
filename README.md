@@ -129,10 +129,21 @@ a UID, username, command line, environment, executable path, or
 remote socket address.
 
 Rust edition 2021, Cargo resolver 2, version 0.1.0, licence
-MIT OR Apache-2.0. External dependencies: `serde_yaml` (config/rules),
+MIT OR Apache-2.0. External dependencies: `serde-saphyr` 3.2.0 (config/rules),
 `serde_json` (JSONL output), `ctrlc` (signal handling). `Cargo.lock` is checked in.
 
 ## Continuous monitoring daemon (TASK-009, TASK-010 delta events)
+
+YAML config and rules use the maintained `serde-saphyr` 3.2.0 parser. The
+hardening policy accepts one UTF-8 document up to 16 MiB per config or rules
+input, rejects duplicate keys, merge keys, unsupported tags, and non-finite
+numbers, and enforces finite complexity limits. Use ordinary typed YAML and
+write booleans as `true` or `false` (case variants are accepted); YAML 1.1
+spellings such as `yes`, `no`, `on`, and `off` are rejected. Quoted boolean-like
+values remain strings. Flatten unsupported merge syntax when migrating. JSON
+support and the 16 KiB
+cache metadata cap remain unchanged; this policy does not guarantee compatibility with all
+historical YAML or imply blanket safe-Rust guarantees.
 
 ```sh
 # Create config file

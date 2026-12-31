@@ -171,15 +171,21 @@ struct Args {
 
 /// Loads and validates a DaemonConfig from a YAML file.
 fn load_config(args: &Args) -> Result<DaemonConfig> {
-    let content = std::fs::read_to_string(&args.config_path).map_err(|e| match e.kind() {
+    let content = retris_core::yaml::read_bounded_file(
+        std::path::Path::new(&args.config_path),
+        retris_core::yaml::MAX_CONFIG_YAML_BYTES,
+    )
+    .map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
             Error::usage("cannot read config file")
         }
         _ => Error::internal("cannot read config file"),
     })?;
 
-    let mut config: DaemonConfig =
-        serde_yaml::from_str(&content).map_err(|_| Error::usage("invalid config format"))?;
+    let content =
+        std::str::from_utf8(&content).map_err(|_| Error::internal("invalid config format"))?;
+    let mut config: DaemonConfig = retris_core::yaml::from_yaml_slice(content.as_bytes())
+        .map_err(|_| Error::usage("invalid config format"))?;
 
     // Override output_path from CLI if specified
     if let Some(ref out) = args.output_path {
