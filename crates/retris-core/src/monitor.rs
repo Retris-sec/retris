@@ -1,6 +1,6 @@
 //! Continuous monitoring daemon core (TASK-009).
 //!
-//! Pure, std-only (plus serde/serde_yaml) scanning and policy evaluation.
+//! Pure, std-only (plus serde/serde-saphyr) scanning and policy evaluation.
 //! No I/O: the caller (retrisd) supplies config, runs the loop, handles signals.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -583,14 +583,20 @@ impl PolicyEngine {
 
     /// Loads rules from a YAML file.
     pub fn from_file(path: &str) -> Result<Self> {
-        let content = std::fs::read_to_string(path).map_err(|e| match e.kind() {
+        let content = crate::yaml::read_bounded_file(
+            std::path::Path::new(path),
+            crate::yaml::MAX_CONFIG_YAML_BYTES,
+        )
+        .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
                 Error::usage("cannot read rules file")
             }
             _ => Error::internal("cannot read rules file"),
         })?;
-        let rules: Vec<PolicyRule> =
-            serde_yaml::from_str(&content).map_err(|_| Error::usage("invalid rules format"))?;
+        let content =
+            std::str::from_utf8(&content).map_err(|_| Error::internal("invalid rules format"))?;
+        let rules: Vec<PolicyRule> = crate::yaml::from_yaml_slice(content.as_bytes())
+            .map_err(|_| Error::usage("invalid rules format"))?;
         Self::new(rules)
     }
 
@@ -1671,7 +1677,7 @@ mod tests {
   severity: "high"
   tags: ["test"]
 "#;
-        let rules: Vec<PolicyRule> = serde_yaml::from_str(yaml).unwrap();
+        let rules: Vec<PolicyRule> = crate::yaml::from_yaml_slice(yaml.as_bytes()).unwrap();
         let engine = PolicyEngine::new(rules).unwrap();
         assert_eq!(engine.rules.len(), 1);
         assert_eq!(engine.rules[0].id, "test-rule");
@@ -1687,7 +1693,7 @@ mod tests {
   severity: "invalid"
   tags: []
 "#;
-        let rules: Vec<PolicyRule> = serde_yaml::from_str(yaml).unwrap();
+        let rules: Vec<PolicyRule> = crate::yaml::from_yaml_slice(yaml.as_bytes()).unwrap();
         let err = PolicyEngine::new(rules).unwrap_err();
         assert_eq!(err.kind(), crate::error::ErrorKind::Usage);
     }
@@ -1705,7 +1711,7 @@ mod tests {
   severity: "high"
   tags: []
 "#;
-        let rules: Vec<PolicyRule> = serde_yaml::from_str(yaml).unwrap();
+        let rules: Vec<PolicyRule> = crate::yaml::from_yaml_slice(yaml.as_bytes()).unwrap();
         let engine = PolicyEngine::new(rules).unwrap();
 
         let conn = ConnectionEntry {
@@ -1860,7 +1866,7 @@ mod tests {
   severity: "critical"
   tags: ["c2"]
 "#;
-        let rules: Vec<PolicyRule> = serde_yaml::from_str(yaml).unwrap();
+        let rules: Vec<PolicyRule> = crate::yaml::from_yaml_slice(yaml.as_bytes()).unwrap();
         let engine = PolicyEngine::new(rules).unwrap();
 
         let now = current_timestamp();
@@ -2041,7 +2047,8 @@ mod tests {
     #[test]
     fn daemon_config_cloud_sync_defaults_and_validation() {
         let yaml = "rules_path: /etc/retris/rules.yaml\n";
-        let cfg: DaemonConfig = serde_yaml::from_str(yaml).expect("parse minimal yaml");
+        let cfg: DaemonConfig =
+            crate::yaml::from_yaml_slice(yaml.as_bytes()).expect("parse minimal yaml");
         assert!(!cfg.cloud_sync_enabled);
         assert_eq!(
             cfg.cloud_sync_interval_secs,

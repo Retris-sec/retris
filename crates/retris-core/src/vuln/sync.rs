@@ -264,7 +264,7 @@ pub fn verify_and_promote_bundle(
         size_bytes: bundle_bytes.len(),
         advisory_count: bundle.advisories.len(),
     };
-    let meta_yaml = serde_yaml::to_string(&meta)
+    let meta_yaml = crate::yaml::to_yaml_string(&meta)
         .map_err(|_| Error::internal("failed to serialize cache metadata"))?;
 
     let active_data_path = cache_dir.join(BUNDLE_DATA_FILE);
@@ -320,7 +320,7 @@ pub fn load_verified_cached_bundle(cache_dir: &Path) -> Result<(Vec<u8>, CacheMe
             "failed to read verified cache metadata ({e}); check bundle.lkg.data or re-run sync-advisories"
         ))
     })?;
-    let meta: CacheMetadata = serde_yaml::from_slice(&meta_bytes).map_err(|_| {
+    let meta: CacheMetadata = crate::yaml::from_yaml_slice(&meta_bytes).map_err(|_| {
         Error::internal(
             "corrupted cache metadata (bundle.meta.yaml); check bundle.lkg.data or re-run sync-advisories",
         )
@@ -590,6 +590,32 @@ mod tests {
             std::env::temp_dir().join(format!("retris-sync-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn reads_legacy_serde_yaml_metadata_and_roundtrips_with_new_parser() {
+        let legacy = br#"schema_version: 1
+sha256: a8783685f54e3736a98d8bb3abed45fcb0d075e8a93f03bfed51a790faf2e254
+source_url: https://example.invalid/synthetic.json
+fetched_at_utc: 2026-12-13T00:00:00Z
+bundle_generated_at_utc: 2026-12-12T00:00:00Z
+size_bytes: 316
+advisory_count: 1
+"#;
+        let expected = CacheMetadata {
+            schema_version: 1,
+            sha256: "a8783685f54e3736a98d8bb3abed45fcb0d075e8a93f03bfed51a790faf2e254".into(),
+            source_url: "https://example.invalid/synthetic.json".into(),
+            fetched_at_utc: "2026-12-13T00:00:00Z".into(),
+            bundle_generated_at_utc: "2026-12-12T00:00:00Z".into(),
+            size_bytes: 316,
+            advisory_count: 1,
+        };
+        let parsed: CacheMetadata = crate::yaml::from_yaml_slice(legacy).unwrap();
+        assert_eq!(parsed, expected);
+        let serialized = crate::yaml::to_yaml_string(&parsed).unwrap();
+        let reread: CacheMetadata = crate::yaml::from_yaml_slice(serialized.as_bytes()).unwrap();
+        assert_eq!(reread, expected);
     }
 
     #[test]

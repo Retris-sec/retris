@@ -43,6 +43,7 @@ pub mod scorecard;
 pub mod ssh_journal_fixtures;
 pub mod state_graph;
 pub mod vuln;
+pub mod yaml;
 
 pub use detection::{
     count_failed_passwords, BruteForceCounter, SshBruteForceFinding, SSH_BRUTE_FORCE_THRESHOLD,

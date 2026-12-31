@@ -1,6 +1,6 @@
 //! Optional local KEV/EPSS vulnerability enrichment parser (TASK-019).
 //!
-//! Pure, bounded, offline-only JSON/YAML parsing via `serde` + `serde_yaml`.
+//! Pure, bounded, offline-only JSON/YAML parsing via `serde` + `serde-saphyr`.
 //! Never computes an uncalibrated composite numeric risk score (`D-016-05`).
 
 use std::collections::BTreeMap;
@@ -49,12 +49,14 @@ pub fn parse_enrichment_bundle(bytes: &[u8]) -> Result<BTreeMap<String, Enrichme
             "enrichment file exceeds maximum allowed size",
         ));
     }
+    std::str::from_utf8(bytes)
+        .map_err(|_| Error::internal("enrichment file is not valid utf-8"))?;
 
     let raw: RawEnrichmentBundle =
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-            serde_json::from_slice(bytes).or_else(|_| serde_yaml::from_slice(bytes))
+            serde_json::from_slice(bytes).or_else(|_| crate::yaml::from_yaml_slice(bytes))
         } else {
-            serde_yaml::from_slice(bytes)
+            crate::yaml::from_yaml_slice(bytes)
         }
         .map_err(|_| Error::internal("malformed enrichment bundle"))?;
 
@@ -202,5 +204,31 @@ entries:
         let rec = &map["CVE-2026-0001"];
         assert!(rec.kev);
         assert_eq!(rec.epss, Some(0.90));
+    }
+
+    #[test]
+    fn parses_record_cap_and_near_byte_cap_with_finite_budgets() {
+        let mut yaml = String::from(
+            "schema_version: 1\nsource: local\ngenerated_at_utc: '2026-12-13T00:00:00Z'\nentries:\n",
+        );
+        for i in 0..MAX_ENRICHMENT_RECORDS {
+            yaml.push_str(&format!(
+                "  - cve_id: CVE-2026-{i:05}\n    kev: false\n    epss: 0.1\n"
+            ));
+        }
+        let parsed = match parse_enrichment_bundle(yaml.as_bytes()) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("100k records fit: {error:?}"),
+        };
+        assert_eq!(parsed.len(), MAX_ENRICHMENT_RECORDS);
+        yaml.push_str("  - cve_id: CVE-2026-over\n    kev: false\n    epss: 0.1\n");
+        assert!(parse_enrichment_bundle(yaml.as_bytes()).is_err());
+
+        let padding = "x".repeat(MAX_ENRICHMENT_BYTES - 128);
+        let near_cap = format!(
+            "schema_version: 1\nsource: {padding}\ngenerated_at_utc: '2026-12-13T00:00:00Z'\nentries: []\n"
+        );
+        assert!(near_cap.len() <= MAX_ENRICHMENT_BYTES);
+        assert!(parse_enrichment_bundle(near_cap.as_bytes()).is_ok());
     }
 }

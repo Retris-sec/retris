@@ -1,6 +1,6 @@
 //! Offline advisory bundle schema and validation (TASK-017).
 //!
-//! Uses existing `serde` + `serde_yaml` in `retris-core` (zero new crates).
+//! Uses the bounded `serde-saphyr` YAML path plus JSON fallback.
 
 use serde::Deserialize;
 
@@ -79,9 +79,9 @@ pub fn parse_advisory_bundle(bytes: &[u8]) -> Result<AdvisoryBundle> {
         .map_err(|_| Error::internal("advisory bundle is not valid utf-8"))?;
 
     let bundle: AdvisoryBundle = if text.trim_start().starts_with('{') {
-        serde_json::from_str(text).or_else(|_| serde_yaml::from_str(text))
+        serde_json::from_str(text).or_else(|_| crate::yaml::from_yaml_slice(bytes))
     } else {
-        serde_yaml::from_str(text)
+        crate::yaml::from_yaml_slice(bytes)
     }
     .map_err(|_| Error::internal("malformed advisory bundle"))?;
 
@@ -270,5 +270,23 @@ mod tests {
 
         let bad_ver = br#"{"schema_version":2,"source":"s","generated_at_utc":"2026-12-13T00:00:00Z","distro":"fedora","distro_version":"44","advisories":[]}"#;
         assert!(parse_advisory_bundle(bad_ver).is_err());
+    }
+
+    #[test]
+    fn parses_advisory_record_cap_and_rejects_cap_plus_one() {
+        let mut yaml = String::from(
+            "schema_version: 1\nsource: local\ngenerated_at_utc: '2026-12-13T00:00:00Z'\ndistro: fedora\ndistro_version: '40'\nadvisories:\n",
+        );
+        for i in 0..MAX_ADVISORY_RECORDS {
+            yaml.push_str(&format!(
+                "  - advisory_id: FEDORA-{i:05}\n    cve_ids: [CVE-2026-{i:05}]\n    severity: Low\n    affected_packages:\n      - name: pkg\n        source_rpm_name: pkg\n        arch: x86_64\n        fixed_epoch: 0\n        fixed_version: '1'\n        fixed_release: '1'\n"
+            ));
+        }
+        let parsed = parse_advisory_bundle(yaml.as_bytes()).expect("50k records fit");
+        assert_eq!(parsed.advisories.len(), MAX_ADVISORY_RECORDS);
+        yaml.push_str(
+            "  - advisory_id: FEDORA-over\n    cve_ids: [CVE-2026-over]\n    severity: Low\n    affected_packages:\n      - name: pkg\n        source_rpm_name: pkg\n        arch: x86_64\n        fixed_epoch: 0\n        fixed_version: '1'\n        fixed_release: '1'\n",
+        );
+        assert!(parse_advisory_bundle(yaml.as_bytes()).is_err());
     }
 }
