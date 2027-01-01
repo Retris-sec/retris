@@ -11,11 +11,17 @@ The local checks run without a Retris account or a separate Retris server.
 
 ## Quickstart — signed beta package
 
-Before executing anything, obtain the [independent trust reference](https://retris-verify.pages.dev/)
-through a separately trusted path and independently confirm its address, the
-owner-confirmed OpenPGP fingerprint, and the pinned installer SHA-256. Verify
-the release signature and checksums before installation. Do not use a blind
-`curl | sh` pipeline, and do not run a mismatched installer. The release's
+Before executing anything, obtain the independent trust reference through an
+independently known owner key/fingerprint or an already authenticated maintainer
+channel. If that is unavailable, stop; do not invent or trust a new address.
+The [independent trust reference](https://retris-verify.pages.dev/) publishes
+trust material, not release availability, and predates this release. Compare
+the downloaded key file's SHA-256 and full fingerprint with that page, then
+verify the downloaded installer's SHA-256 before running it, followed by the
+release signature and checksums. Do not use a blind `curl | sh` pipeline, and
+do not run a mismatched installer. No two-channel process proves absolute
+safety: simultaneous compromise of both channels can invalidate this trust.
+The release's
 [complete verification, installation, CLI, limitation, and uninstall guide](https://github.com/Retris-sec/retris/releases/tag/v0.1.0-beta.1)
 has the exact commands and pinned installer source.
 
@@ -38,9 +44,10 @@ Missing or unreadable evidence is not a clean result, and a binding is not proof
 reachability. SSH detection currently counts failed-password events from IPv4
 sources, without a time window; do not relax log permissions for Retris.
 Distribution-specific checks have coverage limits. The packaged beta includes
-`retrisd`, but does not auto-start it or provide a dashboard, cloud connection,
-AI audit, automated remediation, or application source-code scanning. Follow
-the release guide for safe uninstall.
+`retrisd`, but does not auto-start it. The CLI help may list opt-in commands;
+the beta does not provide a web dashboard, hosted Cloud service, automatic
+cloud connection, AI audit, automated remediation quickstart, or application
+source-code scanning. Follow the release guide for safe uninstall.
 
 ## Developer quickstart — Cargo source build
 
@@ -57,9 +64,11 @@ cargo build --locked -p retris-cli --release
 
 The displayed CLI checks are read-only. The source build and checks create no
 installed service, account, or daemon. To uninstall the source-built CLI,
-remove the binary you built. Do not send server logs, tokens, credentials,
-or raw reports to public issues. See
-[Security policy](SECURITY.md) for private vulnerability reporting.
+remove the binary you built.
+
+For either path, do not post server logs, tokens, credentials, raw reports, or
+identifying data publicly. Use [private vulnerability reporting](SECURITY.md)
+for suspected vulnerabilities and redact sensitive values.
 
 Retris is dual-licensed under the [MIT License](LICENSE-MIT) or the
 [Apache License, Version 2.0](LICENSE-APACHE), at your option.
@@ -89,7 +98,7 @@ Retris is dual-licensed under the [MIT License](LICENSE-MIT) or the
 cargo run -p retris-cli -- report-vulnerabilities --advisories /path/to/bundle.json --format text
 ```
 
-Read-only, unprivileged, stateless offline vulnerability report for Fedora/RPM hosts (`ID=fedora` in `/etc/os-release`, fixed-argv `/usr/bin/rpm -qa`, excluding `gpg-pubkey` pseudo-packages). Compares installed EVR + `SOURCERPM` against an operator-supplied `schema_version: 1` JSON/YAML advisory bundle using pure-Rust `rpmvercmp`. Sets `staleness_warning: true` above 7 days and fails closed (`exit 1`) above 30 days unless `--allow-stale` is passed. Zero network egress, zero local state written, and no automated patching.
+Read-only, unprivileged, stateless offline vulnerability report for Fedora/RPM hosts (`ID=fedora` in `/etc/os-release`, fixed-argv `/usr/bin/rpm -qa`, excluding `gpg-pubkey` pseudo-packages). It requires a trusted, current advisory bundle supplied by the operator; no advisory feed is automatically enrolled. It compares installed EVR + `SOURCERPM` against an operator-supplied `schema_version: 1` JSON/YAML advisory bundle using pure-Rust `rpmvercmp`. Sets `staleness_warning: true` above 7 days and fails closed (`exit 1`) above 30 days unless `--allow-stale` is passed. Zero network egress, zero local state written, and no automated patching.
 
 ## Detection report (TASK-005)
 
