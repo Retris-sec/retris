@@ -4,18 +4,49 @@ Local Linux server security visibility. Find listening services, suspicious SSH
 authentication failures, and hardening or package risks on your own machine.
 The local checks run without a Retris account or a separate Retris server.
 
-> **Early beta candidate.** Use on a test or development host first. Retris
-> reports observations and coverage limits, not a guarantee of security.
-> A local socket binding does not prove that a service is Internet-reachable.
-> Automatic changes, privileged operations, cloud enrollment and the future
-> local web dashboard are not part of the read-only quickstart.
+> **Published signed beta.** [v0.1.0-beta.1](https://github.com/Retris-sec/retris/releases/tag/v0.1.0-beta.1)
+> is for test and development hosts. Retris reports observations and coverage
+> limits, not a guarantee of security. A local socket binding does not prove
+> Internet reachability.
 
-## Quickstart — source build, read-only checks
+## Quickstart — signed beta package
 
-Use a trusted Rust toolchain and an explicitly reviewed source revision.
-Until a verified release exists, this source build is for development testing
-only; it is not a signed release artifact. On Fedora/RPM hosts, start as an
-ordinary user; do not use sudo for these steps.
+Before executing anything, obtain the [independent trust reference](https://retris-verify.pages.dev/)
+through a separately trusted path and independently confirm its address, the
+owner-confirmed OpenPGP fingerprint, and the pinned installer SHA-256. Verify
+the release signature and checksums before installation. Do not use a blind
+`curl | sh` pipeline, and do not run a mismatched installer. The release's
+[complete verification, installation, CLI, limitation, and uninstall guide](https://github.com/Retris-sec/retris/releases/tag/v0.1.0-beta.1)
+has the exact commands and pinned installer source.
+
+The package targets Linux x86_64 with glibc >= 2.39, Python >= 3.11, and
+system GnuPG. It was tested on a clean Ubuntu 24.04.5 VM. Use an ordinary
+user on a disposable test host: no sudo is needed, and installation does not
+start or enable a service.
+
+After the guide's verified install, use the installed CLI:
+
+```sh
+"$HOME/.local/bin/retris-cli" --version
+"$HOME/.local/bin/retris-cli" --help
+"$HOME/.local/bin/retris-cli" report-host-exposure-summary --top 10
+```
+
+These quickstart commands are local and read-only: the exposure summary reports
+local socket bindings. For SSH authentication evidence, use the release guide.
+Missing or unreadable evidence is not a clean result, and a binding is not proof of Internet
+reachability. SSH detection currently counts failed-password events from IPv4
+sources, without a time window; do not relax log permissions for Retris.
+Distribution-specific checks have coverage limits. The packaged beta includes
+`retrisd`, but does not auto-start it or provide a dashboard, cloud connection,
+AI audit, automated remediation, or application source-code scanning. Follow
+the release guide for safe uninstall.
+
+## Developer quickstart — Cargo source build
+
+For development, use a trusted Rust toolchain and an explicitly reviewed source
+revision. This is separate from the signed package path; no Rust installation is
+needed for the packaged beta.
 
 ```sh
 cargo build --locked -p retris-cli --release
@@ -24,23 +55,11 @@ cargo build --locked -p retris-cli --release
 ./target/release/retris-cli report-host-exposure-summary --top 10
 ```
 
-For a readable, operator-selected SSH authentication log:
-
-```sh
-./target/release/retris-cli detect-ssh-brute-force --log /path/to/auth.log
-```
-
-The SSH report currently counts failed-password events from IPv4 sources,
-without a time window. If a file is unreadable or evidence is missing, do not
-treat that as a clean security result. Do not relax log permissions for Retris.
-Run additional local checks only as documented below. The vulnerability report
-requires a trusted, current advisory bundle for Fedora/RPM; no feed is
-automatically enrolled by this quickstart.
-
-Uninstall the source-built CLI by removing the binary you built; the commands
-above create no installed service, account, or daemon. Do not send server logs,
-tokens, credentials or raw reports to public issues. See [Security policy](SECURITY.md)
-for private vulnerability reporting.
+The displayed CLI checks are read-only. The source build and checks create no
+installed service, account, or daemon. To uninstall the source-built CLI,
+remove the binary you built. Do not send server logs, tokens, credentials,
+or raw reports to public issues. See
+[Security policy](SECURITY.md) for private vulnerability reporting.
 
 Retris is dual-licensed under the [MIT License](LICENSE-MIT) or the
 [Apache License, Version 2.0](LICENSE-APACHE), at your option.
