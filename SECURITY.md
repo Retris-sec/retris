@@ -19,7 +19,7 @@ an isolated environment, coordinate a fix and disclosure, and document
 affected versions and available mitigations. No guaranteed response or
 resolution time is promised.
 
-Retris is under active development. Until a verified release is published,
-there is no supported stable release series; reports against the current
-development code are welcome. Retris describes observed evidence and coverage
-limits; it does not guarantee that a host is secure.
+Retris is under active development. Private reports against the public beta and
+the current source are welcome. There is no supported stable release series or
+stable support SLA. Retris describes observed evidence and coverage limits; it
+does not guarantee that a host is secure.
